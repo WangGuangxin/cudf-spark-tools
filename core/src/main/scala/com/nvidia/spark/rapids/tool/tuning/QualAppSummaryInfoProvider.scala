@@ -78,6 +78,14 @@ class QualAppSummaryInfoProvider(
 
   override def hasSqlCacheEvidence: Boolean = appInfo.hasSqlCacheEvidence
 
+  // Unsupported task time over SQL/DataFrame task time. Plan-level noise (ColumnarToRow,
+  // AdaptiveSparkPlan, Subquery, view commands) carries no task time, so this only reflects
+  // stages that really contain unsupported operators.
+  override def getUnsupportedTaskTimeFraction: Option[Double] = appAggStats.collect {
+    case s if s.sqlDataframeTaskDuration > 0 =>
+      s.unsupportedSQLTaskDuration.toDouble / s.sqlDataframeTaskDuration
+  }
+
   def getAppID: String = appInfo.appId
 
   override def getJvmGCFractions: Seq[Double] = {

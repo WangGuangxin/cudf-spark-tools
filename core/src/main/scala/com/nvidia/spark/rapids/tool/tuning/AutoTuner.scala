@@ -1223,7 +1223,9 @@ abstract class AutoTuner(
     pinnedMem: Option[Long],
     spillMem: Option[Long],
     sparkOffHeapMem: Option[Long],
-    pySparkMem: Option[Long] = None
+    pySparkMem: Option[Long] = None,
+    // Only set by the "metrics" host memory policy.
+    hostOffHeapLimit: Option[Long] = None
   ) {
     def hasAnyMemorySettings: Boolean = {
       executorMemOverhead.isDefined ||
@@ -1524,6 +1526,77 @@ abstract class AutoTuner(
           "'RESERVE_SPILL_MEMORY'; using default 'true'")
         true
     }
+  }
+
+  /** True when the "metrics" host memory policy is selected (on-prem only). */
+  private lazy val useMetricsHostMemoryPolicy: Boolean = {
+    !platform.isPlatformCSP &&
+      configProvider.getEntry("HOST_MEM_SIZING_POLICY").getDefault.trim
+        .equalsIgnoreCase("metrics")
+  }
+
+  /**
+   * Sizes executor host memory from application evidence instead of fixed ratios:
+   *  1. heap = HEAP_PER_CORE_NO_FALLBACK * cores when the CPU app has no GPU fallback, else
+   *     HEAP_PER_CORE * cores.
+   *  2. everything else the executor may use goes to spark.executor.memoryOverhead.
+   *  3. JVM_NATIVE_HEADROOM of the overhead is kept for the JVM; the rest is the host off-heap
+   *     limit.
+   *  4. The limit is split between pinned and non-pinned memory: non-pinned dominates when
+   *     multithreaded shuffle skipMerge is on or the CPU log has little/no spill, otherwise
+   *     pinned dominates.
+   */
+  private def calcMetricsHostMemory(
+      numExecutorCores: Int,
+      totalMemForExecExpr: () => Double): Either[String, (MemorySettings, Option[String])] = {
+    val totalMemForExecutors = totalMemForExecExpr().toLong
+    val totalMemMinusReserved: Long = if (nonExecutorMemory > 0) {
+      totalMemForExecutors - nonExecutorMemory
+    } else {
+      (totalMemForExecutors * executorAvailableMemFraction).toLong
+    }
+    val fallbackFractionThreshold = configProvider.getEntry("FALLBACK_TASK_TIME_FRACTION")
+      .getDefault.toDouble
+    val hasFallback = appInfoProvider.getUnsupportedTaskTimeFraction
+      .forall(_ > fallbackFractionThreshold)
+    val heapMB = baselineMemorySettings.executorHeap.getOrElse {
+      val heapPerCoreEntry = if (hasFallback) "HEAP_PER_CORE" else "HEAP_PER_CORE_NO_FALLBACK"
+      configProvider.getEntry(heapPerCoreEntry).getDefaultAsMemory(ByteUnit.MiB) *
+        numExecutorCores
+    }
+    val headroomMB = configProvider.getEntry("JVM_NATIVE_HEADROOM")
+      .getDefaultAsMemory(ByteUnit.MiB)
+    val overheadMB = baselineMemorySettings.executorMemOverhead.getOrElse(
+      totalMemMinusReserved - heapMB)
+    if (overheadMB <= headroomMB) {
+      return Left(generateInsufficientMemoryComment(heapMB, headroomMB + 1, 0L, 0L))
+    }
+    val limitMB = getBaselineSparkProperty("spark.rapids.memory.host.offHeapLimit.size")
+      .map(StringUtils.convertToMB(_, Some(ByteUnit.BYTE)))
+      .getOrElse(overheadMB - headroomMB)
+    val skipMerge = getBaselineSparkProperty("spark.rapids.shuffle.multithreaded.skipMerge")
+      .exists(_.trim.equalsIgnoreCase("true"))
+    val spilledBytes = appInfoProvider.getSpilledMetrics.sum
+    val spillThresholdBytes = configProvider.getEntry("SPILL_SIGNIFICANT_BYTES")
+      .getDefaultAsMemory(ByteUnit.BYTE)
+    val spillSignificant = spilledBytes > spillThresholdBytes
+    val favorNonPinned = skipMerge || !spillSignificant
+    val pinnedRatio = configProvider.getEntry(
+      if (favorNonPinned) "PINNED_RATIO_NONPINNED_FAVORED" else "PINNED_RATIO_PINNED_FAVORED")
+      .getDefault.toDouble
+    val pinnedCapMB = configProvider.getEntry("HOST_PINNED_MAX").getMaxAsMemory(ByteUnit.MiB)
+    val pinnedMB = baselineMemorySettings.pinnedMem.getOrElse(
+      Math.min(pinnedCapMB, (limitMB * pinnedRatio).toLong))
+    val comment =
+      s"Host memory sized from evidence: heap=${heapMB}m " +
+        s"(${if (hasFallback) "GPU fallback present" else "no GPU fallback"}), " +
+        s"overhead=${overheadMB}m, JVM native headroom=${headroomMB}m, " +
+        s"offHeapLimit=${limitMB}m, pinned=${pinnedMB}m (ratio $pinnedRatio; " +
+        s"skipMerge=$skipMerge, spilledBytes=$spilledBytes, " +
+        s"spillSignificant=$spillSignificant => " +
+        s"${if (favorNonPinned) "non-pinned" else "pinned"} favored)."
+    Right((MemorySettings(Some(heapMB), Some(overheadMB), Some(pinnedMB), None, Some(0L),
+      None, Some(limitMB)), Some(comment)))
   }
 
   // scalastyle:off line.size.limit
@@ -2071,7 +2144,12 @@ abstract class AutoTuner(
         val availableMemPerExecExpr = () => availableMemPerExec
         val executorHeapInMB = calcInitialExecutorHeapInMB(availableMemPerExecExpr, execCores)
         val executorHeapExpr = () => executorHeapInMB
-        calcOverallMemory(executorHeapExpr, execCores, availableMemPerExecExpr) match {
+        val memoryResult = if (useMetricsHostMemoryPolicy) {
+          calcMetricsHostMemory(execCores, availableMemPerExecExpr)
+        } else {
+          calcOverallMemory(executorHeapExpr, execCores, availableMemPerExecExpr)
+        }
+        memoryResult match {
           case Right((recomMemorySettings: MemorySettings, rebalanceComment)) =>
             // Sufficient memory available, proceed with recommendations
             rebalanceComment.foreach(appendComment)
@@ -2105,6 +2183,12 @@ abstract class AutoTuner(
                 PySparkMemoryTuningPolicy.PYSPARK_MEMORY_KEY, pySparkMemMB)
             }
 
+            // "metrics" policy: emit the host off-heap limit (pinned/non-pinned split inside it)
+            recomMemorySettings.hostOffHeapLimit.foreach { limitMB =>
+              appendRecommendation("spark.rapids.memory.host.offHeapLimit.enabled", "true")
+              appendRecommendationForMemoryMB("spark.rapids.memory.host.offHeapLimit.size",
+                s"$limitMB")
+            }
             // Add off-heap memory recommendation based on hybrid scan detection
             val offHeapSizeMB = recomMemorySettings.sparkOffHeapMem.getOrElse(0L)
             if (offHeapSizeMB > 0) {

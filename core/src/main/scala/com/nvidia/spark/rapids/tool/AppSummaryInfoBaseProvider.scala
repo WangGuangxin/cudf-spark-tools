@@ -70,6 +70,12 @@ class AppSummaryInfoBaseProvider extends AppInfoPropertyGetter
   def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = Seq.empty
   def getGpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty
   def hasSqlCacheEvidence: Boolean = false
+  /**
+   * Fraction (0..1) of the SQL/DataFrame task time that is attributed to operators that will not
+   * run on the GPU. None means there is no evidence (treated by the AutoTuner as unknown, i.e.
+   * conservatively as fallback present).
+   */
+  def getUnsupportedTaskTimeFraction: Option[Double] = None
   def getSourceSparkRuntime: Option[SparkRuntime.SparkRuntime] = None
 }
 

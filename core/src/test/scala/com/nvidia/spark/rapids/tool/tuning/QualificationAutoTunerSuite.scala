@@ -969,6 +969,75 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
   }
 
   /**
+   * Runs the "metrics" host memory policy on a 16 core / 64 GB on-prem worker (YARN master, so
+   * spark.executor.memoryOverhead is emitted) and returns the recommended properties.
+   */
+  private def getMetricsHostMemoryRecommendations(
+      hasGpuFallback: Boolean,
+      spilledBytes: Long,
+      skipMerge: Boolean): Map[String, String] = {
+    val logEventsProps: mutable.Map[String, String] = mutable.LinkedHashMap[String, String](
+      "spark.executor.cores" -> "16",
+      "spark.executor.memory" -> "8g",
+      "spark.executor.instances" -> "8")
+    val enforced = if (skipMerge) {
+      Map("spark.rapids.shuffle.multithreaded.skipMerge" -> "true",
+        "spark.rapids.memory.host.offHeapLimit.enabled" -> "true")
+    } else {
+      Map.empty[String, String]
+    }
+    val targetClusterInfo = ToolTestUtils.buildTargetClusterInfo(
+      cpuCores = Some(16), memoryGB = Some(64L), gpuCount = Some(1),
+      gpuMemory = Some("40g"), gpuDevice = Some("a100"), enforcedSparkProperties = enforced)
+    val infoProvider = getMockInfoProvider(
+      maxInput = 0.0,
+      spilledMetrics = Seq(spilledBytes),
+      jvmGCFractions = Seq(0.0),
+      propsFromLog = logEventsProps,
+      sparkVersion = Some(testSparkVersion),
+      hasGpuFallback = hasGpuFallback)
+    val tuningConfigs = ToolTestUtils.buildTuningConfigs(default = List(
+      TuningConfigEntry(name = "HOST_MEM_SIZING_POLICY", default = "metrics")))
+    val platform = PlatformFactory.createInstance(PlatformNames.ONPREM, Some(targetClusterInfo))
+    configureEventLogClusterInfoForTest(
+      platform = platform, numCores = 16, numWorkers = 8, gpuCount = 1,
+      sparkProperties = logEventsProps.toMap)
+    val autoTuner = buildAutoTunerForTests(infoProvider, platform,
+      sparkMaster = Some(Yarn), userProvidedTuningConfigs = Some(tuningConfigs))
+    val (properties, comments) = autoTuner.getRecommendedProperties()
+    val output = Profiler.getAutoTunerResultsAsString(properties, comments)
+    "--conf (\\S+?)=(\\S+)".r.findAllMatchIn(output).map(m => m.group(1) -> m.group(2)).toMap
+  }
+
+  // 16 cores, 64g worker: heap + overhead = 64g.
+  // Overhead - 4g JVM native headroom = off-heap limit.
+  forAll(Table(
+      ("fallback", "spilledBytes", "skipMerge", "heap", "overhead", "limit", "pinned"),
+      // no fallback => 1g heap per core (16g); little spill => non-pinned favored
+      // (0.25 of 48g-4g=44g)
+      (false, 0L, false, "16g", "48g", "45056m", "11g"),
+      // spill below the 1g threshold is still "little"
+      (false, 512L * 1024 * 1024, false, "16g", "48g", "45056m", "11g"),
+      // significant spill without skipMerge => pinned favored (0.75 of 44g, capped at 32g)
+      (false, 8L * 1024 * 1024 * 1024, false, "16g", "48g", "45056m", "32g"),
+      // skipMerge wins over significant spill => non-pinned favored
+      (false, 8L * 1024 * 1024 * 1024, true, "16g", "48g", "45056m", "11g"),
+      // fallback present => heap is 2g per core (32g), rest is overhead
+      (true, 0L, false, "32g", "32g", "28672m", "7g"))) {
+    (fallback: Boolean, spilledBytes: Long, skipMerge: Boolean, heap: String, overhead: String,
+        limit: String, pinned: String) =>
+      test(s"metrics host memory policy: fallback=$fallback spill=$spilledBytes " +
+          s"skipMerge=$skipMerge") {
+        val rec = getMetricsHostMemoryRecommendations(fallback, spilledBytes, skipMerge)
+        assert(rec.get("spark.executor.memory").contains(heap))
+        assert(rec.get("spark.executor.memoryOverhead").contains(overhead))
+        assert(rec.get("spark.rapids.memory.host.offHeapLimit.enabled").contains("true"))
+        assert(rec.get("spark.rapids.memory.host.offHeapLimit.size").contains(limit))
+        assert(rec.get("spark.rapids.memory.pinnedPool.size").contains(pinned))
+      }
+  }
+
+  /**
    * Test to validate onPrem platform with offHeapLimit enabled.
    * This tests the new memory calculation logic with NON_EXECUTOR_MEM and offHeapLimit features.
    */

@@ -187,6 +187,71 @@ default:
     default: 0.5
     usedBy: spark.rapids.memory.pinnedPool.size
 
+  - name: HOST_MEM_SIZING_POLICY
+    description: >-
+      Selects how host memory is split for on-prem GPU executors. "legacy" keeps the fixed-ratio
+      sizing (heap per core, pinned ratio of the off-heap limit). "metrics" sizes the executor
+      heap from CPU fallback evidence, gives all remaining executor memory to
+      spark.executor.memoryOverhead, reserves JVM_NATIVE_HEADROOM from it, emits the rest as
+      spark.rapids.memory.host.offHeapLimit.size, and splits the limit between the pinned and
+      non-pinned pools from the shuffle skipMerge setting and CPU spill evidence.
+    default: legacy
+    usedBy: spark.executor.memory, spark.executor.memoryOverhead, spark.rapids.memory.host.offHeapLimit.size, spark.rapids.memory.pinnedPool.size
+
+  - name: HEAP_PER_CORE_NO_FALLBACK
+    description: >-
+      Executor heap per CPU core used by the "metrics" policy when the CPU application has no
+      operators that fall back to the CPU on the GPU. When there is fallback (or it is unknown),
+      the heap uses HEAP_PER_CORE as before.
+    default: 1g
+    usedBy: spark.executor.memory
+
+  - name: FALLBACK_TASK_TIME_FRACTION
+    description: >-
+      Used by the "metrics" policy. The CPU application is considered to have GPU fallback when
+      the task time attributed to unsupported operators exceeds this fraction of the SQL task
+      time (or when it cannot be determined).
+    default: 0.01
+    usedBy: spark.executor.memory
+
+  - name: JVM_NATIVE_HEADROOM
+    description: >-
+      Part of spark.executor.memoryOverhead that the "metrics" policy keeps out of
+      spark.rapids.memory.host.offHeapLimit.size for JVM native memory (metaspace, thread stacks,
+      code cache, direct buffers not managed by the plugin).
+    default: 4g
+    usedBy: spark.rapids.memory.host.offHeapLimit.size
+
+  - name: HOST_PINNED_MAX
+    description: >-
+      Upper bound of the pinned pool for the "metrics" policy.
+    default: 32g
+    max: 32g
+    usedBy: spark.rapids.memory.pinnedPool.size
+
+  - name: PINNED_RATIO_NONPINNED_FAVORED
+    description: >-
+      Fraction of the host off-heap limit given to the pinned pool by the "metrics" policy when
+      non-pinned memory should dominate (multithreaded shuffle skipMerge enabled, or little/no
+      spill in the CPU event log).
+    default: 0.25
+    usedBy: spark.rapids.memory.pinnedPool.size
+
+  - name: PINNED_RATIO_PINNED_FAVORED
+    description: >-
+      Fraction of the host off-heap limit given to the pinned pool by the "metrics" policy when
+      pinned memory should dominate (skipMerge disabled and significant spill in the CPU event
+      log).
+    default: 0.75
+    usedBy: spark.rapids.memory.pinnedPool.size
+
+  - name: SPILL_SIGNIFICANT_BYTES
+    description: >-
+      Total (memory + disk) bytes spilled in the CPU event log above which spill is considered
+      significant by the "metrics" policy.
+    default: 1g
+    usedBy: spark.rapids.memory.pinnedPool.size
+
   - name: SPILL_MEMORY
     description: >-
       Amount of memory reserved for spilling operations.
