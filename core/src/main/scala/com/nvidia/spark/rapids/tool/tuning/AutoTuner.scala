@@ -1571,9 +1571,26 @@ abstract class AutoTuner(
     if (overheadMB <= headroomMB) {
       return Left(generateInsufficientMemoryComment(heapMB, headroomMB + 1, 0L, 0L))
     }
-    val limitMB = getBaselineSparkProperty("spark.rapids.memory.host.offHeapLimit.size")
+    // Enforced and preserved values are never overwritten, so the rule sizes pinned memory
+    // against what the executor will actually get:
+    //  - offHeapLimit kept disabled: no limit is emitted; pinned is sized from the non-heap
+    //    budget (overhead minus headroom) instead.
+    //  - a kept offHeapLimit.size larger than that budget is left as is but warned about, and
+    //    pinned is sized from the budget so it still fits in the container.
+    val offHeapLimitDisabled = getBaselineSparkProperty(
+      "spark.rapids.memory.host.offHeapLimit.enabled").exists(_.trim.equalsIgnoreCase("false"))
+    val budgetMB = overheadMB - headroomMB
+    val userLimitMB = getBaselineSparkProperty("spark.rapids.memory.host.offHeapLimit.size")
       .map(StringUtils.convertToMB(_, Some(ByteUnit.BYTE)))
-      .getOrElse(overheadMB - headroomMB)
+    val limitMB = userLimitMB.getOrElse(budgetMB)
+    val oversizedLimitComment = userLimitMB.filter(_ > budgetMB && !offHeapLimitDisabled).map {
+      userMB =>
+        s"'spark.rapids.memory.host.offHeapLimit.size' (${userMB}m) is larger than " +
+          s"memoryOverhead (${overheadMB}m) minus the JVM native headroom (${headroomMB}m). " +
+          "The executor may exceed its container memory and be killed on YARN or Kubernetes. " +
+          s"Consider at most ${budgetMB}m."
+    }
+    val pinnedBaseMB = Math.min(limitMB, budgetMB)
     val skipMerge = getBaselineSparkProperty("spark.rapids.shuffle.multithreaded.skipMerge")
       .exists(_.trim.equalsIgnoreCase("true"))
     val spilledBytes = appInfoProvider.getSpilledMetrics.sum
@@ -1586,17 +1603,24 @@ abstract class AutoTuner(
       .getDefault.toDouble
     val pinnedCapMB = configProvider.getEntry("HOST_PINNED_MAX").getMaxAsMemory(ByteUnit.MiB)
     val pinnedMB = baselineMemorySettings.pinnedMem.getOrElse(
-      Math.min(pinnedCapMB, (limitMB * pinnedRatio).toLong))
+      Math.min(pinnedCapMB, (pinnedBaseMB * pinnedRatio).toLong))
+    val limitDesc = if (offHeapLimitDisabled) {
+      "offHeapLimit kept disabled (pinned sized from the non-heap budget)"
+    } else {
+      s"offHeapLimit=${limitMB}m"
+    }
     val comment =
       s"Host memory sized from evidence: heap=${heapMB}m " +
         s"(${if (hasFallback) "GPU fallback present" else "no GPU fallback"}), " +
         s"overhead=${overheadMB}m, JVM native headroom=${headroomMB}m, " +
-        s"offHeapLimit=${limitMB}m, pinned=${pinnedMB}m (ratio $pinnedRatio; " +
+        s"$limitDesc, pinned=${pinnedMB}m (ratio $pinnedRatio; " +
         s"skipMerge=$skipMerge, spilledBytes=$spilledBytes, " +
         s"spillSignificant=$spillSignificant => " +
-        s"${if (favorNonPinned) "non-pinned" else "pinned"} favored)."
+        s"${if (favorNonPinned) "non-pinned" else "pinned"} favored)." +
+        oversizedLimitComment.map(" " + _).getOrElse("")
+    val hostOffHeapLimit = if (offHeapLimitDisabled) None else Some(limitMB)
     Right((MemorySettings(Some(heapMB), Some(overheadMB), Some(pinnedMB), None, Some(0L),
-      None, Some(limitMB)), Some(comment)))
+      None, hostOffHeapLimit), Some(comment)))
   }
 
   // scalastyle:off line.size.limit

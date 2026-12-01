@@ -975,17 +975,26 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
   private def getMetricsHostMemoryRecommendations(
       hasGpuFallback: Boolean,
       spilledBytes: Long,
-      skipMerge: Boolean): Map[String, String] = {
+      skipMerge: Boolean,
+      extraEnforced: Map[String, String] = Map.empty): Map[String, String] =
+    getMetricsHostMemoryOutput(hasGpuFallback, spilledBytes, skipMerge, extraEnforced)._1
+
+  /** Same as above, also returning the raw AutoTuner output (with comments). */
+  private def getMetricsHostMemoryOutput(
+      hasGpuFallback: Boolean,
+      spilledBytes: Long,
+      skipMerge: Boolean,
+      extraEnforced: Map[String, String]): (Map[String, String], String) = {
     val logEventsProps: mutable.Map[String, String] = mutable.LinkedHashMap[String, String](
       "spark.executor.cores" -> "16",
       "spark.executor.memory" -> "8g",
       "spark.executor.instances" -> "8")
-    val enforced = if (skipMerge) {
+    val enforced = (if (skipMerge) {
       Map("spark.rapids.shuffle.multithreaded.skipMerge" -> "true",
         "spark.rapids.memory.host.offHeapLimit.enabled" -> "true")
     } else {
       Map.empty[String, String]
-    }
+    }) ++ extraEnforced
     val targetClusterInfo = ToolTestUtils.buildTargetClusterInfo(
       cpuCores = Some(16), memoryGB = Some(64L), gpuCount = Some(1),
       gpuMemory = Some("40g"), gpuDevice = Some("a100"), enforcedSparkProperties = enforced)
@@ -1006,7 +1015,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       sparkMaster = Some(Yarn), userProvidedTuningConfigs = Some(tuningConfigs))
     val (properties, comments) = autoTuner.getRecommendedProperties()
     val output = Profiler.getAutoTunerResultsAsString(properties, comments)
-    "--conf (\\S+?)=(\\S+)".r.findAllMatchIn(output).map(m => m.group(1) -> m.group(2)).toMap
+    ("--conf (\\S+?)=(\\S+)".r.findAllMatchIn(output).map(m => m.group(1) -> m.group(2)).toMap,
+      output)
   }
 
   // 16 cores, 64g worker: heap + overhead = 64g.
@@ -1035,6 +1045,39 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         assert(rec.get("spark.rapids.memory.host.offHeapLimit.size").contains(limit))
         assert(rec.get("spark.rapids.memory.pinnedPool.size").contains(pinned))
       }
+  }
+
+  test("metrics host memory policy keeps an enforced disabled offHeapLimit") {
+    val rec = getMetricsHostMemoryRecommendations(hasGpuFallback = false, spilledBytes = 0L,
+      skipMerge = false,
+      extraEnforced = Map("spark.rapids.memory.host.offHeapLimit.enabled" -> "false"))
+    assert(rec.get("spark.rapids.memory.host.offHeapLimit.enabled").contains("false"))
+    assert(!rec.contains("spark.rapids.memory.host.offHeapLimit.size"))
+    // pinned still comes from the non-heap budget: 0.25 * (48g - 4g) = 11g
+    assert(rec.get("spark.executor.memoryOverhead").contains("48g"))
+    assert(rec.get("spark.rapids.memory.pinnedPool.size").contains("11g"))
+  }
+
+  test("metrics host memory policy warns about an enforced oversized offHeapLimit") {
+    val (rec, output) = getMetricsHostMemoryOutput(hasGpuFallback = false,
+      spilledBytes = 8L * 1024 * 1024 * 1024, skipMerge = false,
+      extraEnforced = Map("spark.rapids.memory.host.offHeapLimit.size" -> "60g"))
+    // the enforced value is kept, but pinned is sized from 48g - 4g = 44g (0.75 => 33g,
+    // capped at 32g) rather than from 60g
+    assert(rec.get("spark.rapids.memory.host.offHeapLimit.size").contains("60g"))
+    assert(rec.get("spark.rapids.memory.pinnedPool.size").contains("32g"))
+    assert(output.contains("is larger than memoryOverhead (49152m) minus the JVM native " +
+      "headroom (4096m)"))
+    assert(output.contains("Consider at most 45056m."))
+  }
+
+  test("metrics host memory policy sizes pinned from a smaller enforced offHeapLimit") {
+    val (rec, output) = getMetricsHostMemoryOutput(hasGpuFallback = false, spilledBytes = 0L,
+      skipMerge = false,
+      extraEnforced = Map("spark.rapids.memory.host.offHeapLimit.size" -> "20g"))
+    assert(rec.get("spark.rapids.memory.host.offHeapLimit.size").contains("20g"))
+    assert(rec.get("spark.rapids.memory.pinnedPool.size").contains("5g"))
+    assert(!output.contains("is larger than memoryOverhead"))
   }
 
   /**
