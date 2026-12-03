@@ -107,11 +107,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val pressureTestConfigs = ToolTestUtils.buildTuningConfigs(qualification = List(
       TuningConfigEntry(name = "HEAP_PER_CORE", default = "2g")))
     def qualify(shuffleGiB: Option[Long], overrides: Map[String, String] = Map.empty,
-        excluded: List[String] = Nil, platformName: String = PlatformNames.ONPREM,
+        excluded: List[String] = Nil, preserved: List[String] = Nil,
+        platformName: String = PlatformNames.ONPREM,
         omitHostEnabled: Boolean = false,
         parquetP95: Option[Long] = None,
         sourcePartitions: Int = 1000,
         sourceSkipMerge: Option[String] = None,
+        sourceShuffleManager: Option[String] = None,
         sparkVersion: Option[String] = Some(testSparkVersion)): (Map[String, String], String) = {
       val props = mutable.LinkedHashMap(
         "spark.executor.cores" -> "4",
@@ -120,6 +122,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         "spark.sql.files.maxPartitionBytes" -> "128m",
         shufflePartitions -> sourcePartitions.toString)
       sourceSkipMerge.foreach(value => props(skipMerge) = value)
+      sourceShuffleManager.foreach(value => props("spark.shuffle.manager") = value)
       val peak = if (parquetP95.isDefined) 107.0 * 1024 * 1024 else 0.0
       val info = getMockInfoProvider(peak, Seq(0L), Seq(0.0), props, sparkVersion,
         largestCpuShuffleReadStage = shuffleGiB.map(n => (1032L, n * 1024 * 1024 * 1024)),
@@ -127,7 +130,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       val enforced = if (omitHostEnabled) defaults - hostLimitEnabled else defaults
       val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(32), memoryGB = Some(128L),
         gpuCount = Some(1), gpuDevice = Some("l20"), enforcedSparkProperties = enforced ++ overrides,
-        excludeSparkProperties = excluded)
+        excludeSparkProperties = excluded, preserveSparkProperties = preserved)
       val platform = PlatformFactory.createInstance(platformName, Some(target))
       configureEventLogClusterInfoForTest(platform, numCores = 4, numWorkers = 1,
         gpuCount = 1, sparkProperties = props.toMap)
@@ -164,6 +167,29 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       .get(manager) shouldBe None
     qualify(None, Map(manager -> "sort"), sparkVersion = Some("3.5.1"))._1
       .get(skipMerge) shouldBe None
+    Seq(
+      "sort",
+      "org.apache.spark.shuffle.sort.SortShuffleManager",
+      "org.apache.spark.shuffle.sort.ColumnarShuffleManager"
+    ).foreach { sourceManager =>
+      val (recs, _) = qualify(Some(74L), sourceShuffleManager = Some(sourceManager),
+        sparkVersion = Some("3.5.1"))
+      recs(skipMerge) shouldBe "true"
+      recs(manager) shouldBe "com.nvidia.spark.rapids.spark351.RapidsShuffleManager"
+      recs(connections) shouldBe "4"
+      recs(pinned) shouldBe "16g"
+    }
+    qualify(Some(74L),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.celeborn.SparkShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L),
+      preserved = List(manager),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.sort.ColumnarShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L),
+      excluded = List(manager),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.sort.ColumnarShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
     val (unsupported, unsupportedComments) = qualify(None, sparkVersion = Some("3.5.10"))
     unsupported.get(manager) shouldBe None
     unsupportedComments should include("unsupported Spark version: '3.5.10'")

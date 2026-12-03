@@ -1807,11 +1807,28 @@ abstract class AutoTuner(
     }
   }
 
+  private def targetShuffleManagerSupportsSkipMerge: Boolean = {
+    val key = "spark.shuffle.manager"
+    if (skippedRecommendations.contains(key)) {
+      getPropertyValue(key).exists(_.trim.endsWith(".RapidsShuffleManager"))
+    } else {
+      getBaselineSparkProperty(key) match {
+        case Some(manager) => manager.trim.endsWith(".RapidsShuffleManager")
+        case None =>
+          getPropertyValue(key).forall { manager =>
+            val trimmed = manager.trim
+            trimmed.endsWith(".RapidsShuffleManager") ||
+              (autoTunerHelper == QualificationAutoTunerHelper &&
+                AutoTuner.isReplaceableCpuShuffleManager(trimmed))
+          }
+      }
+    }
+  }
+
   private def targetSupportsSkipMergeShuffle: Boolean = {
     getPropertyValue("spark.rapids.shuffle.mode")
       .forall(_.trim.equalsIgnoreCase("MULTITHREADED")) &&
-      getPropertyValue("spark.shuffle.manager")
-        .forall(_.trim.endsWith(".RapidsShuffleManager")) &&
+      targetShuffleManagerSupportsSkipMerge &&
       getPropertyValue("spark.rapids.sql.enabled").forall(_.trim.equalsIgnoreCase("true")) &&
       getPropertyValue("spark.shuffle.service.enabled").forall(_.trim.equalsIgnoreCase("false")) &&
       !skippedRecommendations.contains("spark.rapids.shuffle.mode")
@@ -3581,6 +3598,16 @@ object AutoTuner {
   private val RapidsHostLimitSize = "spark.rapids.memory.host.offHeapLimit.size"
   private val RapidsSkipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
   private val RapidsPinnedPoolSize = "spark.rapids.memory.pinnedPool.size"
+  // CPU-only local shuffle managers (default Spark sort and Gluten/Velox columnar) that
+  // Qualification replaces with RapidsShuffleManager on GPU targets unless preserved/enforced.
+  private val REPLACEABLE_CPU_SHUFFLE_MANAGERS = Set(
+    "org.apache.spark.shuffle.sort.SortShuffleManager",
+    "org.apache.spark.shuffle.sort.ColumnarShuffleManager"
+  )
+
+  private def isReplaceableCpuShuffleManager(manager: String): Boolean = {
+    manager.equalsIgnoreCase("sort") || REPLACEABLE_CPU_SHUFFLE_MANAGERS.contains(manager)
+  }
   private[tuning] val CACHE_SERIALIZER_PROPERTY = "spark.sql.cache.serializer"
   private[tuning] val OFF_HEAP_PROPERTIES =
     Seq("spark.memory.offHeap.enabled", "spark.memory.offHeap.size")
