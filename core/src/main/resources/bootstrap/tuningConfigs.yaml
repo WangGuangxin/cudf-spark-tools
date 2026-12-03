@@ -491,6 +491,9 @@ default:
 
 # Qualification tool specific tuning configs
 qualification:
+  - name: HEAP_PER_CORE
+    default: 1g
+
   - name: BATCH_SIZE_BYTES
     description: >-
       Batch size for GPU operations optimized for qualification workloads

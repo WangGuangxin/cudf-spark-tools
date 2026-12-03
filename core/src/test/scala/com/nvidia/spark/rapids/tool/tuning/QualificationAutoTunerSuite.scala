@@ -45,6 +45,10 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
   val qualLogDir: String = ToolTestUtils.getTestResourcePath("spark-events-qualification")
   val autoTunerHelper: AutoTunerHelper = QualificationAutoTunerHelper
 
+  private val skipMergeConnectionsComment =
+    "'spark.shuffle.io.numConnectionsPerPeer' is set to 4 for RAPIDS multithreaded " +
+      "skipMerge with a configured host memory limit."
+
   /**
    * Default Spark properties to be used when building the Qualification AutoTuner
    */
@@ -87,6 +91,167 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
 
     properties.find(_.name == AutoTuner.CACHE_SERIALIZER_PROPERTY).map(_.getTuneValue()) shouldBe
       Some("com.nvidia.spark.ParquetCachedBatchSerializer")
+  }
+
+  test("Qualification reduces pinned memory only for a budgeted heavy skipMerge shuffle") {
+    val pinned = "spark.rapids.memory.pinnedPool.size"
+    val hostLimit = "spark.rapids.memory.host.offHeapLimit.size"
+    val hostLimitEnabled = "spark.rapids.memory.host.offHeapLimit.enabled"
+    val skipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
+    val connections = "spark.shuffle.io.numConnectionsPerPeer"
+    val shufflePartitions = "spark.sql.shuffle.partitions"
+    val aqeInitial = "spark.sql.adaptive.coalescePartitions.initialPartitionNum"
+    val defaults = Map(
+      "spark.executor.instances" -> "2",
+      hostLimitEnabled -> "true")
+    val pressureTestConfigs = ToolTestUtils.buildTuningConfigs(qualification = List(
+      TuningConfigEntry(name = "HEAP_PER_CORE", default = "2g")))
+    def qualify(shuffleGiB: Option[Long], overrides: Map[String, String] = Map.empty,
+        excluded: List[String] = Nil, preserved: List[String] = Nil,
+        platformName: String = PlatformNames.ONPREM,
+        omitHostEnabled: Boolean = false,
+        parquetP95: Option[Long] = None,
+        sourcePartitions: Int = 1000,
+        sourceSkipMerge: Option[String] = None,
+        sourceShuffleManager: Option[String] = None,
+        sparkVersion: Option[String] = Some(testSparkVersion)): (Map[String, String], String) = {
+      val props = mutable.LinkedHashMap(
+        "spark.executor.cores" -> "4",
+        "spark.executor.instances" -> "84",
+        "spark.executor.memory" -> "16g",
+        "spark.sql.files.maxPartitionBytes" -> "128m",
+        shufflePartitions -> sourcePartitions.toString)
+      sourceSkipMerge.foreach(value => props(skipMerge) = value)
+      sourceShuffleManager.foreach(value => props("spark.shuffle.manager") = value)
+      val peak = if (parquetP95.isDefined) 107.0 * 1024 * 1024 else 0.0
+      val info = getMockInfoProvider(peak, Seq(0L), Seq(0.0), props, sparkVersion,
+        largestCpuShuffleReadStage = shuffleGiB.map(n => (1032L, n * 1024 * 1024 * 1024)),
+        parquetFileScanInputP95 = parquetP95)
+      val enforced = if (omitHostEnabled) defaults - hostLimitEnabled else defaults
+      val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(32), memoryGB = Some(128L),
+        gpuCount = Some(1), gpuDevice = Some("l20"), enforcedSparkProperties = enforced ++ overrides,
+        excludeSparkProperties = excluded, preserveSparkProperties = preserved)
+      val platform = PlatformFactory.createInstance(platformName, Some(target))
+      configureEventLogClusterInfoForTest(platform, numCores = 4, numWorkers = 1,
+        gpuCount = 1, sparkProperties = props.toMap)
+      val (values, comments) = buildAutoTunerForTests(info, platform,
+        userProvidedTuningConfigs = Some(pressureTestConfigs))
+        .getRecommendedProperties(showOnlyUpdatedProps = false)
+      (values.map(p => p.name -> p.getTuneValue()).toMap, comments.map(_.comment).mkString("\n"))
+    }
+
+    val (recommended, comments) = qualify(Some(74L))
+    recommended(skipMerge) shouldBe "true"
+    recommended(pinned) shouldBe "16g"
+    recommended(hostLimit) shouldBe "56g"
+    recommended(connections) shouldBe "4"
+    comments should include("CPU shuffle stage 1032")
+
+    qualify(None)._1(skipMerge) shouldBe "true"
+    qualify(Some(74L), Map(skipMerge -> "false"))._1(skipMerge) shouldBe "false"
+    qualify(Some(74L), sourceSkipMerge = Some("false"))._1(skipMerge) shouldBe "false"
+    qualify(Some(74L), Map("spark.rapids.shuffle.mode" -> "UCX"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L), Map("spark.shuffle.service.enabled" -> "true"))._1
+      .get(skipMerge) shouldBe None
+    qualify(Some(74L), Map("spark.shuffle.manager" -> "sort"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L), Map(hostLimitEnabled -> "false"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L), excluded = List(skipMerge))._1.get(skipMerge) shouldBe None
+
+    val manager = "spark.shuffle.manager"
+    Seq("3.5.1" -> "351", "3.5.7-custom" -> "357").foreach { case (version, shim) =>
+      val (recommendations, _) = qualify(None, sparkVersion = Some(version))
+      recommendations(skipMerge) shouldBe "true"
+      recommendations(manager) shouldBe s"com.nvidia.spark.rapids.spark$shim.RapidsShuffleManager"
+    }
+    qualify(None, Map(skipMerge -> "false"), sparkVersion = Some("3.5.1"))._1
+      .get(manager) shouldBe None
+    qualify(None, Map(manager -> "sort"), sparkVersion = Some("3.5.1"))._1
+      .get(skipMerge) shouldBe None
+    Seq(
+      "sort",
+      "org.apache.spark.shuffle.sort.SortShuffleManager",
+      "org.apache.spark.shuffle.sort.ColumnarShuffleManager"
+    ).foreach { sourceManager =>
+      val (recs, _) = qualify(Some(74L), sourceShuffleManager = Some(sourceManager),
+        sparkVersion = Some("3.5.1"))
+      recs(skipMerge) shouldBe "true"
+      recs(manager) shouldBe "com.nvidia.spark.rapids.spark351.RapidsShuffleManager"
+      recs(connections) shouldBe "4"
+      recs(pinned) shouldBe "16g"
+    }
+    qualify(Some(74L),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.celeborn.SparkShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L),
+      preserved = List(manager),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.sort.ColumnarShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
+    qualify(Some(74L),
+      excluded = List(manager),
+      sourceShuffleManager = Some("org.apache.spark.shuffle.sort.ColumnarShuffleManager"),
+      sparkVersion = Some("3.5.1"))._1.get(skipMerge) shouldBe None
+    val (unsupported, unsupportedComments) = qualify(None, sparkVersion = Some("3.5.10"))
+    unsupported.get(manager) shouldBe None
+    unsupportedComments should include("unsupported Spark version: '3.5.10'")
+    val (missingVersion, missingVersionComments) = qualify(None, sparkVersion = None)
+    missingVersion.get(manager) shouldBe None
+    missingVersionComments should include(shuffleManagerCommentForMissingVersion)
+
+    val explicit = qualify(Some(74L), Map(hostLimit -> "59g"))._1
+    explicit(hostLimit) shouldBe "59g"
+    explicit(pinned) shouldBe "15g"
+
+    qualify(None)._1(pinned) shouldBe "32g"
+    qualify(Some(8L))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map(skipMerge -> "false"))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map("spark.shuffle.service.enabled" -> "true"))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map("spark.dynamicAllocation.enabled" -> "true"))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map("spark.shuffle.manager" -> "sort"))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map("spark.sql.files.maxPartitionBytes" -> "600m"))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map(pinned -> "40g"))._1(pinned) shouldBe "40g"
+    qualify(Some(74L), excluded = List(hostLimit))._1(pinned) shouldBe "32g"
+    qualify(Some(74L), Map(connections -> "2"))._1(connections) shouldBe "2"
+    qualify(Some(74L), Map(skipMerge -> "false"))._1.get(connections) shouldBe None
+    qualify(Some(74L), Map("spark.shuffle.service.enabled" -> "true"))._1
+      .get(connections) shouldBe None
+    qualify(Some(74L), Map("spark.shuffle.manager" -> "sort"))._1
+      .get(connections) shouldBe None
+    qualify(Some(74L), excluded = List(hostLimit))._1.get(connections) shouldBe None
+    qualify(Some(74L), excluded = List(connections))._1.get(connections) shouldBe None
+
+    recommended(aqeInitial) shouldBe "8"
+    recommended(shufflePartitions) shouldBe "1000"
+    qualify(None)._1.get(aqeInitial) should not contain "8"
+    qualify(Some(100L))._1.get(aqeInitial) should not contain "8"
+    qualify(Some(74L), Map(aqeInitial -> "15"))._1(aqeInitial) shouldBe "15"
+    qualify(Some(74L), Map("spark.dynamicAllocation.enabled" -> "true"))._1
+      .get(aqeInitial) should not contain "8"
+    qualify(Some(74L), Map("spark.sql.adaptive.coalescePartitions.enabled" -> "false"))._1
+      .get(aqeInitial) shouldBe None
+    val lowPartitions = qualify(None, Map(skipMerge -> "false"), sourcePartitions = 4)._1
+    lowPartitions(aqeInitial) shouldBe "8"
+    lowPartitions(shufflePartitions) shouldBe "4"
+
+    val fileSplit = "spark.sql.files.maxPartitionBytes"
+    val p95 = Some(21L * 1024 * 1024)
+    val (budgetedScan, scanComments) = qualify(Some(74L), parquetP95 = p95)
+    budgetedScan(pinned) shouldBe "16g"
+    budgetedScan(fileSplit) shouldBe "256m"
+    scanComments should include("CPU Parquet scan task input P95")
+    qualify(Some(74L), Map(pinned -> "16g"), parquetP95 = p95)._1(fileSplit) shouldBe "2g"
+    qualify(Some(74L), Map(fileSplit -> "512m"), parquetP95 = p95)._1(fileSplit) shouldBe "512m"
+
+    val cloudOverrides = Map("spark.executor.cores" -> "16",
+      "spark.executor.memoryOverhead" -> "16g", "spark.sql.files.maxPartitionBytes" -> "64m")
+    Seq(PlatformNames.EMR, PlatformNames.DATAPROC_GKE).foreach { platformName =>
+      val cloud = qualify(Some(74L), cloudOverrides, platformName = platformName,
+        omitHostEnabled = true)._1
+      cloud(hostLimitEnabled) shouldBe "true"
+      cloud(hostLimit) shouldBe "13926m"
+      cloud(skipMerge) shouldBe "true"
+      cloud(connections) shouldBe "4"
+      cloud(pinned) shouldBe "4g"
+    }
   }
 
   test("Qualification preserves a custom cache serializer with an advisory") {
@@ -226,13 +391,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         FSUtils.readFileContentAsUTF8(Paths.get(tuningReportPath, s"$appId.conf").toString)
 
       assertExpectedLinesExist(Seq(
-        "--conf spark.executor.memory=64g",
-        "--conf spark.rapids.memory.pinnedPool.size=6553m",
+        "--conf spark.executor.memory=32g",
+        "--conf spark.rapids.memory.pinnedPool.size=8g",
         s"- ${photonOffHeapExcludedComment(16191)}"
       ), tuningResults)
       assertExpectedLinesExist(Seq(
-        "--conf spark.executor.memory=64g",
-        "--conf spark.rapids.memory.pinnedPool.size=6553m"
+        "--conf spark.executor.memory=32g",
+        "--conf spark.rapids.memory.pinnedPool.size=8g"
       ), combinedConf)
       assert(!combinedConf.contains("spark.memory.offHeap"))
     }
@@ -308,7 +473,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val (output, combined) = runWithPhotonDefaultMemory(ToolTestUtils.buildTargetClusterInfo(
       enforcedSparkProperties = Map("spark.memory.offHeap.enabled" -> "false"),
       excludeSparkProperties = List("spark.memory.offHeap.size")))
-    output should include("--conf spark.executor.memory=16g")
+    output should include("--conf spark.executor.memory=8g")
     combined.get("spark.memory.offHeap.enabled") shouldBe Some("false")
     combined.get("spark.memory.offHeap.size") shouldBe None
   }
@@ -328,7 +493,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           excludeSparkProperties = List(excludedKey))
       }
       val (output, combined) = runWithPhotonDefaultMemory(targetCluster)
-      output should include("--conf spark.executor.memory=16g")
+      output should include("--conf spark.executor.memory=8g")
       output should include(offHeapDroppedComment(keptKey))
       combined.keySet.intersect(AutoTuner.OFF_HEAP_PROPERTIES.toSet) shouldBe empty
     }
@@ -392,7 +557,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       val output = Profiler.getAutoTunerResultsAsString(properties, comments)
       val combinedKeys = autoTuner.combineSparkProperties(properties).map(_.property)
 
-      assert(output.contains("--conf spark.executor.memory=16g") == offHeapDropped)
+      assert(output.contains("--conf spark.executor.memory=8g") == offHeapDropped)
       assert(output.contains(photonOffHeapExcludedComment(35262)) == expectComment)
       Seq("spark.memory.offHeap.enabled", "spark.memory.offHeap.size").foreach { key =>
         assert(combinedKeys.contains(key) == !offHeapDropped, key)
@@ -445,7 +610,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
   val testData: TableFor3[String, String, Seq[String]] = Table(
     ("testName", "workerMemory", "expectedResults"),
     ("less memory available for executors",
-      "16g",
+      "8g",
       Seq(
         "--conf spark.executor.memory=[FILL_IN_VALUE]",
         "--conf spark.executor.memoryOverhead=[FILL_IN_VALUE]",
@@ -453,13 +618,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         s"- ${notEnoughMemCommentForKey("spark.executor.memory")}",
         s"- ${notEnoughMemCommentForKey("spark.executor.memoryOverhead")}",
         s"- ${notEnoughMemCommentForKey("spark.rapids.memory.pinnedPool.size")}",
-        s"- ${notEnoughMemComment(22118, includeOffHeapAdvice = false)}"
+        s"- ${notEnoughMemComment(13107, includeOffHeapAdvice = false)}"
       )),
     ("sufficient memory available for executors",
       "44g",
       Seq(
-        "--conf spark.executor.memory=16g",
-        "--conf spark.executor.memoryOverhead=30g",
+        "--conf spark.executor.memory=8g",
+        "--conf spark.executor.memoryOverhead=38g",
         "--conf spark.rapids.memory.pinnedPool.size=8g"
       ))
   )
@@ -583,12 +748,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
             |--conf spark.dataproc.enhanced.optimizer.enabled=true
             |--conf spark.executor.cores=8
             |--conf spark.executor.instances=4
-            |--conf spark.executor.memory=16g
-            |--conf spark.executor.memoryOverhead=9830m
+            |--conf spark.executor.memory=8g
+            |--conf spark.executor.memoryOverhead=18022m
             |--conf spark.executor.resource.gpu.amount=1
             |--conf spark.locality.wait=0
             |--conf spark.plugins=com.nvidia.spark.SQLPlugin
-            |--conf spark.rapids.memory.pinnedPool.size=4g
+            |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+            |--conf spark.rapids.memory.host.offHeapLimit.size=15318m
+            |--conf spark.rapids.memory.pinnedPool.size=8g
             |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
             |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
             |--conf spark.rapids.sql.batchSizeBytes=3g
@@ -610,6 +777,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
             |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
             |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
             |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+            |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+            |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
             |- 'spark.rapids.memory.pinnedPool.size' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -691,13 +860,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=21243m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=6
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -709,13 +883,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -829,19 +1008,24 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
-          |--conf spark.executor.memoryOverhead=109772m
+          |--conf spark.executor.memory=8g
+          |--conf spark.executor.memoryOverhead=117964m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.executor.resource.gpu.discoveryScript=/opt/sparkPlugin/gpuDiscoveryScript.sh
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=109772m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -854,13 +1038,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.discoveryScript' was user-enforced in the target cluster properties.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -966,6 +1155,30 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       explicitExecutorOverhead = Some("6g"))
 
     assert(recommendations.get("spark.executor.memoryOverhead").contains("6g"))
+  }
+
+  test("Qualification derives a RAPIDS host limit with a bounded overhead reserve") {
+    val enabled = "spark.rapids.memory.host.offHeapLimit.enabled"
+    val size = "spark.rapids.memory.host.offHeapLimit.size"
+    val low = getHostOffHeapLimitMemoryRecommendations(PlatformNames.EMR,
+      offHeapLimitEnabled = false, pySparkMemory = Some("4g"),
+      explicitExecutorOverhead = Some("6144"))
+    low(enabled) shouldBe "true"
+    low(size) shouldBe "5222m"
+
+    val high = getHostOffHeapLimitMemoryRecommendations(PlatformNames.ONPREM,
+      offHeapLimitEnabled = true, explicitExecutorOverhead = Some("64g"), workerMemoryGB = 128L)
+    high(enabled) shouldBe "true"
+    high(size) shouldBe "56g"
+
+    val disabled = getHostOffHeapLimitMemoryRecommendations(PlatformNames.EMR,
+      offHeapLimitEnabled = false, extraEnforced = Map(enabled -> "false"))
+    disabled(enabled) shouldBe "false"
+    disabled should not contain key (size)
+
+    val explicit = getHostOffHeapLimitMemoryRecommendations(PlatformNames.EMR,
+      offHeapLimitEnabled = true, extraEnforced = Map(size -> "7g"))
+    explicit(size) shouldBe "7g"
   }
 
   /**
@@ -1143,17 +1356,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memory=8g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=104g
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -1164,13 +1382,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -1213,17 +1436,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memory=8g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
-          |--conf spark.rapids.memory.pinnedPool.size=7373m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=20889m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -1234,13 +1462,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should include the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -1291,17 +1524,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memory=8g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.existing.plugin1,com.existing.plugin2
-          |--conf spark.rapids.memory.pinnedPool.size=7373m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=20889m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -1311,13 +1549,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |Comments:
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- ${getEnforcedPropertyComment("spark.plugins")}
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -1636,17 +1879,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=32g
+          |--conf spark.executor.memory=16g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=41779m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=24
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=24
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=4
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=32
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -1659,13 +1907,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -1764,6 +2017,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
             |--conf spark.executor.resource.gpu.amount=1
             |--conf spark.locality.wait=0
             |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+            |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+            |--conf spark.rapids.memory.host.offHeapLimit.size=9747m
             |--conf spark.rapids.memory.pinnedPool.size=3686m
             |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
             |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1787,6 +2042,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
             |- ${getExcludedPropertyComment("spark.master")}
             |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
             |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+            |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+            |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
             |- 'spark.rapids.memory.pinnedPool.size' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -1853,17 +2110,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memory=8g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.existing.plugin1,com.existing.plugin2
-          |--conf spark.rapids.memory.pinnedPool.size=7373m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=20889m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=20
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
+          |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=400
@@ -1875,13 +2137,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |Comments:
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- ${getEnforcedPropertyComment("spark.plugins")}
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-          |- $shuffleManagerCommentForQualification
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+          |- 'spark.shuffle.manager' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
           |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -1943,19 +2210,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=10
-          |--conf spark.executor.memory=32g
-          |--conf spark.executor.memoryOverhead=13107m
+          |--conf spark.executor.memoryOverhead=29491m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
-          |--conf spark.rapids.memory.pinnedPool.size=4915m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.format.parquet.multithreaded.combine.waitTime=1000
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=80
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -1970,13 +2240,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
           |- $shuffleManagerCommentForQualification
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
@@ -1997,7 +2272,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val logEventsProps = mutable.LinkedHashMap[String, String](
       "spark.executor.cores" -> "8",
       "spark.executor.instances" -> "4",
-      "spark.executor.memory" -> "16g",
+      "spark.executor.memory" -> "8g",
       "spark.dynamicAllocation.enabled" -> "false",
       "spark.dynamicAllocation.initialExecutors" -> "10",
       "spark.dynamicAllocation.minExecutors" -> "5",
@@ -2060,7 +2335,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         |- ${notEnoughMemCommentForKey("spark.rapids.memory.pinnedPool.size")}
         |- ${classPathComments("rapids.jars.missing")}
         |- ${classPathComments("rapids.shuffle.jars")}
-        |- ${notEnoughMemComment(22118, includeOffHeapAdvice = false)}
+        |- ${notEnoughMemComment(13107, includeOffHeapAdvice = false)}
         |- $additionalSparkPluginsComment
         |""".stripMargin
     // scalastyle:on line.size.limit
@@ -2117,19 +2392,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=10
-          |--conf spark.executor.memory=32g
-          |--conf spark.executor.memoryOverhead=13107m
+          |--conf spark.executor.memoryOverhead=29491m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
-          |--conf spark.rapids.memory.pinnedPool.size=4915m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.format.parquet.multithreaded.combine.waitTime=1000
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=80
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -2147,13 +2425,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
           |- $shuffleManagerCommentForQualification
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
@@ -2211,19 +2494,22 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=14
-          |--conf spark.executor.memory=32g
-          |--conf spark.executor.memoryOverhead=13107m
+          |--conf spark.executor.memoryOverhead=29491m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
-          |--conf spark.rapids.memory.pinnedPool.size=4915m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
+          |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
+          |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
           |--conf spark.rapids.sql.batchSizeBytes=1g
           |--conf spark.rapids.sql.concurrentGpuTasks=3
           |--conf spark.rapids.sql.enabled=true
           |--conf spark.rapids.sql.format.parquet.multithreaded.combine.waitTime=1000
           |--conf spark.rapids.sql.multiThreadedRead.numThreads=80
+          |--conf spark.shuffle.io.numConnectionsPerPeer=4
           |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
           |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
           |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -2239,13 +2525,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+          |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
+          |- $skipMergeConnectionsComment
+          |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
           |- $shuffleManagerCommentForQualification
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
           |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
@@ -2507,17 +2798,21 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
          |--conf spark.dynamicAllocation.minExecutors=1
          |--conf spark.executor.cores=16
          |--conf spark.executor.instances=2
-         |--conf spark.executor.memory=32g
          |--conf spark.executor.resource.gpu.amount=1
          |--conf spark.locality.wait=0
          |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+         |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+         |--conf spark.rapids.memory.host.offHeapLimit.size=41779m
          |--conf spark.rapids.memory.pinnedPool.size=8g
          |--conf spark.rapids.shuffle.multiThreaded.reader.threads=24
          |--conf spark.rapids.shuffle.multiThreaded.writer.threads=24
+         |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
          |--conf spark.rapids.sql.batchSizeBytes=1g
          |--conf spark.rapids.sql.concurrentGpuTasks=3
          |--conf spark.rapids.sql.enabled=true
          |--conf spark.rapids.sql.multiThreadedRead.numThreads=32
+         |--conf spark.shuffle.io.numConnectionsPerPeer=4
+         |--conf spark.shuffle.manager=com.nvidia.spark.rapids.spark$testSmVersion.RapidsShuffleManager
          |--conf spark.sql.adaptive.advisoryPartitionSizeInBytes=128m
          |--conf spark.sql.adaptive.autoBroadcastJoinThreshold=[FILL_IN_VALUE]
          |--conf spark.sql.adaptive.coalescePartitions.initialPartitionNum=200
@@ -2529,13 +2824,18 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
          |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
          |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
          |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+         |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+         |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
          |- 'spark.rapids.memory.pinnedPool.size' was not set.
          |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
          |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
+         |- 'spark.rapids.shuffle.multithreaded.skipMerge' was not set.
          |- 'spark.rapids.sql.batchSizeBytes' was not set.
          |- 'spark.rapids.sql.enabled' was not set.
          |- 'spark.rapids.sql.multiThreadedRead.numThreads' was not set.
-         |- 'spark.shuffle.manager' is not recommended because the Spark version on the GPU cluster is unknown during Qualification.
+         |- $skipMergeConnectionsComment
+         |- 'spark.shuffle.io.numConnectionsPerPeer' was not set.
+         |- 'spark.shuffle.manager' was not set.
          |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
          |- 'spark.sql.adaptive.autoBroadcastJoinThreshold' was not set.
          |- 'spark.sql.adaptive.coalescePartitions.initialPartitionNum' was not set.
@@ -2595,7 +2895,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       userProvidedTuningConfigs = Some(tuningConfigs))
     val (properties, comments) =
       autoTuner.getRecommendedProperties()
-    properties.find(_.name == "spark.executor.memory").map(_.getTuneValue()) shouldBe Some("32g")
+    // The new 16 GiB heap matches the source value, so it is not emitted as a change.
+    properties.find(_.name == "spark.executor.memory") shouldBe None
     // After enforcement: initial capped from 9 to 4,
     // max=floor(9*0.5)=4, min=max(1,floor(4*0.5))=2
     assertDynamicAllocationRecommendations(properties, comments,

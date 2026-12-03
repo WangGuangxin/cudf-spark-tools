@@ -117,6 +117,27 @@ class QualAppSummaryInfoProvider(
       dsInfo, rawAggMetrics.stageAggs, planGraphForSqlVersion)
   }
 
+  override lazy val getParquetFileScanInputP95: Option[Long] = {
+    val finalScans = dsInfo.filter(_.fromFinalPlan)
+    if (finalScans.isEmpty || finalScans.exists(scan => !scan.format.equalsIgnoreCase("parquet")) ||
+        appInfo.stageManager.getFailedStages.nonEmpty) {
+      None
+    } else {
+      val inputSizes = FileScanInputMetrics.candidateStageIds(finalScans, planGraphForSqlVersion)
+        .iterator.flatMap { stage =>
+          appInfo.taskManager.getAllTasksStageAttempt(stage.toInt).iterator
+            .filter(task => task.successful && !task.speculative && task.input_bytesRead > 0)
+            .map(_.input_bytesRead)
+        }.toArray
+      if (inputSizes.length >= 20) {
+        java.util.Arrays.sort(inputSizes)
+        Some(inputSizes(math.ceil(inputSizes.length * 0.95).toInt - 1))
+      } else {
+        None
+      }
+    }
+  }
+
   // Rapids Jar will be empty since CPU event logs are used here
   override def getRapidsJars: Seq[String] = {
     Seq.empty
@@ -151,6 +172,36 @@ class QualAppSummaryInfoProvider(
       rawAggMetrics.ioAggs.map(_.srTotalBytesReadSum).sum * 1.0 / rawAggMetrics.ioAggs.size
     } else {
       0.0
+    }
+  }
+
+  override def getLargestCpuShuffleReadPerExecutor(
+      targetExecutors: Int, executorTaskSlots: Int): Option[(Long, Double)] = {
+    if (appInfo.gpuMode || appInfo.stageManager.getFailedStages.nonEmpty) {
+      None
+    } else {
+      rawAggMetrics.stageAggs.iterator
+        .filter(row => row.numTasks >= targetExecutors && row.srTotalBytesReadSum > 0 &&
+          row.duration.exists(_ > 0))
+        .map { row =>
+          val evenShare = row.srTotalBytesReadSum.toDouble / targetExecutors
+          val taskReads = appInfo.taskManager.getAllTasksStageAttempt(row.id.toInt).iterator
+            .filter(task => task.successful && !task.speculative)
+            .map(_.sr_totalBytesRead).toArray
+          val estimate = if (taskReads.length >= 20) {
+            // The upper tail can matter even when the stage-wide share fits. Use a sampled
+            // task wave bounded by the total observed bytes, not an allocation prediction.
+            java.util.Arrays.sort(taskReads)
+            val p95 = taskReads(math.ceil(taskReads.length * 0.95).toInt - 1)
+            val slots = math.min(executorTaskSlots, math.ceil(
+              row.numTasks.toDouble / targetExecutors).toInt)
+            math.max(evenShare, math.min(row.srTotalBytesReadSum.toDouble, p95.toDouble * slots))
+          } else {
+            evenShare
+          }
+          (row.id, estimate)
+        }
+        .reduceOption { (left, right) => if (left._2 >= right._2) left else right }
     }
   }
 
