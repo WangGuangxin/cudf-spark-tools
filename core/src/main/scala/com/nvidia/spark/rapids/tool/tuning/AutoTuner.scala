@@ -1200,7 +1200,7 @@ abstract class AutoTuner(
   def calcInitialExecutorHeapInMB(executorContainerMemCalculator: () => Double,
       numExecCores: Int): Long = {
     val maxExecutorHeap = Math.max(0, executorContainerMemCalculator()).toInt
-    // give up to 2GB of heap to each executor core
+    // Give each executor core up to the configured heap budget.
     // TODO - revisit this in future as we could let heap be bigger
     Math.min(maxExecutorHeap,
       configProvider.getEntry("HEAP_PER_CORE").getDefaultAsMemory(ByteUnit.MiB) * numExecCores)
@@ -1598,7 +1598,7 @@ abstract class AutoTuner(
       Either[String, (MemorySettings, Option[String])] = {
 
     // Set executor heap using a baseline value, if present, otherwise max of
-    // calculator result and 2GB/core.
+    // calculator result and the configured heap per core.
     val unconstrainedExecutorHeapMB = execHeapCalculator()
     val executorHeapMB = baselineMemorySettings.executorHeap.getOrElse {
       Math.max(
@@ -1817,7 +1817,7 @@ abstract class AutoTuner(
       !skippedRecommendations.contains("spark.rapids.shuffle.mode")
   }
 
-  private def targetUsesSkipMergeShuffle: Boolean = {
+  protected def targetUsesSkipMergeShuffle: Boolean = {
     val key = AutoTuner.RapidsSkipMerge
     targetSupportsSkipMergeShuffle && !skippedRecommendations.contains(key) &&
       getPropertyValue(key).exists(_.trim.equalsIgnoreCase("true"))
@@ -2330,19 +2330,21 @@ abstract class AutoTuner(
     recommendPySparkMemoryReservationConfig()
   }
 
-  def calculateJobLevelRecommendations(): Unit = {
-    // TODO - do we do anything with 200 shuffle partitions or maybe if its close
-    // set the Spark config  spark.shuffle.sort.bypassMergeThreshold
+  private def recommendShuffleManager(): Unit = {
     if (platform.getUserEnforcedSparkProperty("spark.shuffle.manager").isEmpty) {
-      // Process shuffle manager only if not user-enforced
       getShuffleManagerClassName match {
         case Right(smClassName) => appendRecommendation("spark.shuffle.manager", smClassName)
         case Left(comment) => appendComment("spark.shuffle.manager", comment, prependKey = false)
       }
     }
     appendComment(classPathComments("rapids.shuffle.jars"))
+  }
+
+  def calculateJobLevelRecommendations(): Unit = {
     recommendFileCache()
     recommendMaxPartitionBytes()
+    // TODO - do we do anything with 200 shuffle partitions or maybe if its close
+    // set the Spark config  spark.shuffle.sort.bypassMergeThreshold
     // Recommend shuffle partitions here.
     // Note that this may get overridden if AQE is enabled.
     recommendShufflePartitions()
@@ -3342,6 +3344,7 @@ abstract class AutoTuner(
       recommendPluginProps()
       calculateJobLevelRecommendations()
       calculateClusterLevelRecommendations()
+      recommendShuffleManager()
       recommendQualificationParquetSplit()
       recommendQualificationShuffleConnections()
       // Evaluate the optional coordinated reduction before setting the GPU wave size.
