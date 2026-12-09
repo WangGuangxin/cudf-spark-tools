@@ -142,6 +142,7 @@ class SingleAppSummaryInfoProvider(
   private lazy val distinctLocations = app.dsInfo.groupBy(_.location)
   override def isAppInfoAvailable: Boolean = Option(app).isDefined
   override def hasSqlCacheEvidence: Boolean = appInfo.hasSqlCacheEvidence
+  override def getShuffleDiskSavingsSummary = appInfo.getShuffleDiskSavingsSummary
 
   override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = {
     PySparkMemoryEvidence.fromApp(appInfo)

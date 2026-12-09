@@ -16,13 +16,15 @@
 
 package com.nvidia.spark.rapids.tool
 
+import com.nvidia.spark.rapids.ShuffleDiskSavingsSummary
 import com.nvidia.spark.rapids.tool.analysis.AggRawMetricsResult
 import com.nvidia.spark.rapids.tool.analysis.AppSQLPlanAnalyzer
 import com.nvidia.spark.rapids.tool.profiling.{AppInfoColumnarExchangeMetrics,
   AppInfoJobStageAggMetricsVisitor, AppInfoPropertyGetter, AppInfoReadMetrics,
   AppInfoShuffleStageInputMetrics, AppInfoSqlTaskAggMetricsVisitor, AppInfoSQLTaskInputSizes,
   BaseProfilingAppSummaryInfoProvider, DataSourceProfileResult, ProfilerResult,
-  PySparkMemoryEvidence, SingleAppSummaryInfoProvider, StageAggGpuMetricsProfileResult}
+  PySparkMemoryEvidence, SingleAppSummaryInfoProvider, SkipMergeShuffleEvidence,
+  StageAggGpuMetricsProfileResult}
 import com.nvidia.spark.rapids.tool.tuning.QualAppSummaryInfoProvider
 
 import org.apache.spark.sql.rapids.tool.ToolUtils
@@ -75,6 +77,8 @@ class AppSummaryInfoBaseProvider extends AppInfoPropertyGetter
   def getGpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty
   def hasSqlCacheEvidence: Boolean = false
   def getSourceSparkRuntime: Option[SparkRuntime.SparkRuntime] = None
+  def getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None
+  def getShuffleDiskSavingsSummary: Option[ShuffleDiskSavingsSummary] = None
 }
 
 

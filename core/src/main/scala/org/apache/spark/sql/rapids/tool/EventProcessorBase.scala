@@ -20,7 +20,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.rapids.SparkRapidsBuildInfoEvent
+import com.nvidia.spark.rapids.{SparkRapidsBuildInfoEvent, SparkRapidsShuffleDiskSavingsEvent}
 import com.nvidia.spark.rapids.tool.planparser.db.DBLogMetadataEvent
 import com.nvidia.spark.rapids.tool.profiling.{BlockManagerRemovedCase, DriverAccumCase, JobInfoClass, ProfileUtils, ResourceProfileInfoCase, SQLExecutionInfoClass, SQLPlanMetricsCase}
 
@@ -105,6 +105,9 @@ abstract class EventProcessorBase[T <: AppBase](app: T) extends SparkListener wi
       case _: SparkRapidsBuildInfoEvent =>
         doSparkRapidsBuildInfoEvent(app,
           event.asInstanceOf[SparkRapidsBuildInfoEvent])
+      case _: SparkRapidsShuffleDiskSavingsEvent =>
+        doSparkRapidsShuffleDiskSavingsEvent(app,
+          event.asInstanceOf[SparkRapidsShuffleDiskSavingsEvent])
       case _: DBLogMetadataEvent =>
         doDBLogMetadataEvent(app, event.asInstanceOf[DBLogMetadataEvent])
       case _ =>
@@ -249,6 +252,13 @@ abstract class EventProcessorBase[T <: AppBase](app: T) extends SparkListener wi
     app.sparkRapidsBuildInfo = event
   }
 
+  def doSparkRapidsShuffleDiskSavingsEvent(
+      app: T,
+      event: SparkRapidsShuffleDiskSavingsEvent): Unit = {
+    logDebug("Processing event: " + event.getClass)
+    app.shuffleDiskSavingsEvents += event
+  }
+
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
     case e: SparkListenerSQLExecutionStart =>
       doSparkListenerSQLExecutionStart(app, e)
@@ -262,6 +272,10 @@ abstract class EventProcessorBase[T <: AppBase](app: T) extends SparkListener wi
       doSparkListenerDriverAccumUpdates(app, e)
     case e: SparkListenerLogStart =>
       doSparkListenerLogStart(app, e)
+    case e: SparkRapidsBuildInfoEvent =>
+      doSparkRapidsBuildInfoEvent(app, e)
+    case e: SparkRapidsShuffleDiskSavingsEvent =>
+      doSparkRapidsShuffleDiskSavingsEvent(app, e)
     case _ =>
       val wasResourceProfileAddedEvent = doSparkListenerResourceProfileAddedReflect(app, event)
       if (!wasResourceProfileAddedEvent) {

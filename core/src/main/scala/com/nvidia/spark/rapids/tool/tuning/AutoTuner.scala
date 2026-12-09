@@ -1840,12 +1840,85 @@ abstract class AutoTuner(
       getPropertyValue(key).exists(_.trim.equalsIgnoreCase("true"))
   }
 
-  private def recommendQualificationSkipMerge(memory: MemorySettings): Unit = {
+  private def resolveSkipMergeTargetExecutors: Int = {
+    getBaselineSparkProperty("spark.executor.instances")
+      .flatMap(v => Try(v.trim.toInt).toOption)
+      .orElse(platform.recommendedClusterInfo.map(_.numExecutors))
+      .orElse(getPropertyValue("spark.dynamicAllocation.maxExecutors")
+        .flatMap(v => Try(v.trim.toInt).toOption))
+      .filter(_ > 0)
+      .getOrElse(0)
+  }
+
+  private def buildSkipMergePolicyInput(
+      memory: MemorySettings,
+      executorCores: Int): SkipMergePolicyInput = {
+    val taskOverheadMB = memorySizeMB(
+      getPropertyValue("spark.rapids.memory.host.taskOverhead.size").getOrElse("15m"))
+      .getOrElse(15L)
+    val effectivePinnedMB = computeSkipMergePinnedCandidate(memory, executorCores)
+      .map(_._3)
+      .orElse(memory.pinnedMem)
+      .getOrElse(0L)
+    val partialFileMemThreshold = getPropertyValue(
+      "spark.rapids.memory.host.partialFileBufferMemoryThreshold")
+      .flatMap(v => Try(v.trim.toDouble).toOption)
+      .filter(v => v > 0.0 && v <= 1.0)
+      .getOrElse(0.5)
+    val shuffleSyncEnabled = getPropertyValue("spark.shuffle.sync")
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+    SkipMergePolicyInput(
+      hasSqlCacheEvidence = appInfoProvider.hasSqlCacheEvidence,
+      applicationHadOom = applicationHadOom,
+      hasContainerOom = appInfoProvider match {
+        case prof: BaseProfilingAppSummaryInfoProvider =>
+          prof.gpuShuffleStagesWithContainerOom.nonEmpty
+        case _ => false
+      },
+      hasShuffleStageSpill = appInfoProvider.getShuffleStagesWithPosSpilling.nonEmpty,
+      hasShuffleSkew = appInfoProvider.getShuffleSkewStages.nonEmpty,
+      hostLimitMB = memory.rapidsHostLimit.map(_.sizeMB).getOrElse(0L),
+      effectivePinnedMB = effectivePinnedMB,
+      taskOverheadMB = taskOverheadMB,
+      executorCores = executorCores,
+      targetExecutors = resolveSkipMergeTargetExecutors,
+      partialFileMemoryThreshold = partialFileMemThreshold,
+      shuffleSyncEnabled = shuffleSyncEnabled,
+      evidence = appInfoProvider.getSkipMergeShuffleEvidence
+    )
+  }
+
+  private def recommendQualificationSkipMerge(
+      memory: MemorySettings,
+      executorCores: Int): Unit = {
     val key = AutoTuner.RapidsSkipMerge
-    if (autoTunerHelper == QualificationAutoTunerHelper && memory.rapidsHostLimit.isDefined &&
-        targetSupportsSkipMergeShuffle && getPropertyValue(key).isEmpty &&
-        !ignoreRecommendation(key) && !platform.isPropertyPreserved(key)) {
-      appendRecommendation(key, "true")
+    if (autoTunerHelper != QualificationAutoTunerHelper || memory.rapidsHostLimit.isEmpty ||
+        !targetSupportsSkipMergeShuffle) {
+      return
+    }
+    val existing = getPropertyValue(key)
+    val policyConfig = SkipMergePolicyConfig.fromProvider(configProvider)
+    val decision = SkipMergeShufflePolicy.evaluate(
+      buildSkipMergePolicyInput(memory, executorCores), policyConfig)
+
+    if (existing.isEmpty && !ignoreRecommendation(key) && !platform.isPropertyPreserved(key)) {
+      decision match {
+        case SkipMergeDecision.Enable(signals) =>
+          if (signals.nonEmpty) {
+            logInfo(s"Recommending $key=true (${signals.mkString(", ")})")
+          }
+          appendRecommendation(key, "true")
+        case SkipMergeDecision.Block(reason, _) =>
+          logInfo(s"Not recommending $key=true: $reason")
+          appendComment(key, s"is not recommended: $reason")
+      }
+    } else if (existing.exists(_.trim.equalsIgnoreCase("true"))) {
+      decision match {
+        case SkipMergeDecision.Block(reason, true) =>
+          appendComment(key, s"is enabled, but heuristic checks flagged a risk: $reason")
+        case _ =>
+      }
     }
   }
 
@@ -1872,20 +1945,19 @@ abstract class AutoTuner(
     }
   }
 
-  /** Reduce the first GPU run's pinned pool when CPU shuffle indicates pageable pressure. */
-  private def qualifySkipMergeHostMemory(
+  private def computeSkipMergePinnedCandidate(
       memory: MemorySettings,
-      executorCores: Int): MemorySettings = {
+      executorCores: Int): Option[(Long, Long, Long)] = {
     import AutoTuner.RapidsPinnedPoolSize
 
-    val eligibleTarget = autoTunerHelper == QualificationAutoTunerHelper &&
-      memory.rapidsHostLimit.isDefined && targetUsesSkipMergeShuffle &&
+    val eligible = autoTunerHelper == QualificationAutoTunerHelper &&
+      memory.rapidsHostLimit.isDefined &&
       getPropertyValue("spark.dynamicAllocation.enabled")
         .forall(_.trim.equalsIgnoreCase("false")) &&
       !ignoreRecommendation(RapidsPinnedPoolSize) &&
       !platform.isPropertyPreserved(RapidsPinnedPoolSize)
-    if (!eligibleTarget) {
-      return memory
+    if (!eligible) {
+      return None
     }
 
     val targetExecutors = getBaselineSparkProperty("spark.executor.instances") match {
@@ -1899,7 +1971,7 @@ abstract class AutoTuner(
     val filePartitionMB = memorySizeMB(getPropertyValue("spark.sql.files.maxPartitionBytes")
       .getOrElse("128m"))
     val taskCpus = Try(getPropertyValue("spark.task.cpus").getOrElse("1").trim.toInt).toOption
-    val candidate = for {
+    for {
       hostLimit <- memory.rapidsHostLimit
       limit = hostLimit.sizeMB
       overhead <- taskOverheadMB
@@ -1921,8 +1993,19 @@ abstract class AutoTuner(
       smallerPinned = math.max(math.ceil(pinned / 2048.0) * 1024, pinnedFloorMB).toLong
       if smallerPinned < pinned
     } yield (stageId, limit, smallerPinned)
+  }
 
-    candidate.map { case (stageId, limit, pinned) =>
+  /** Reduce the first GPU run's pinned pool when CPU shuffle indicates pageable pressure. */
+  private def qualifySkipMergeHostMemory(
+      memory: MemorySettings,
+      executorCores: Int): MemorySettings = {
+    import AutoTuner.RapidsPinnedPoolSize
+
+    if (!targetUsesSkipMergeShuffle) {
+      return memory
+    }
+
+    computeSkipMergePinnedCandidate(memory, executorCores).map { case (stageId, limit, pinned) =>
       appendComment(RapidsPinnedPoolSize,
         s"is reduced to ${pinned}m for the first GPU run with skipMerge. CPU shuffle " +
           s"stage $stageId indicates pressure on the non-pinned budget at a ${limit}m " +
@@ -2262,7 +2345,7 @@ abstract class AutoTuner(
         val executorHeapExpr = () => executorHeapInMB
         calcOverallMemory(executorHeapExpr, execCores, availableMemPerExecExpr) match {
           case Right((memory, rebalanceComment)) =>
-            recommendQualificationSkipMerge(memory)
+            recommendQualificationSkipMerge(memory, execCores)
             val recomMemorySettings = qualifySkipMergeHostMemory(memory, execCores)
             // Sufficient memory available, proceed with recommendations
             rebalanceComment.foreach(appendComment)

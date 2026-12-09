@@ -50,6 +50,7 @@ eventsTable:
   streamingQueryEnd: org.apache.spark.sql.streaming.StreamingQueryListener$QueryTerminatedEvent
   # List of cuDF plugin events
   rapidsBuildInfo: com.nvidia.spark.rapids.SparkRapidsBuildInfoEvent
+  rapidsShuffleDiskSavings: com.nvidia.spark.rapids.SparkRapidsShuffleDiskSavingsEvent
   # List of Spark Connect events (Spark 3.5+).
   # These events are deserialized by JsonProtocol when the spark-connect jar is on the
   # classpath. Otherwise they are silently skipped (ClassNotFoundException -> None).
@@ -147,6 +148,7 @@ toolsConfig:
       - streamingQueryStart
       - streamingQueryEnd
       - rapidsBuildInfo
+      - rapidsShuffleDiskSavings
       # Spark Connect events (Spark 3.5+)
       - connectSessionStarted
       - connectSessionClosed

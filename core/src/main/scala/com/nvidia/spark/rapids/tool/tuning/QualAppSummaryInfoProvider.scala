@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.tool.tuning
 
 import com.nvidia.spark.rapids.tool.AppSummaryInfoBaseProvider
 import com.nvidia.spark.rapids.tool.analysis.{AggRawMetricsResult, AppSQLPlanAnalyzer}
-import com.nvidia.spark.rapids.tool.profiling.{DataSourceProfileResult, PySparkMemoryEvidence, ShuffleInputProvenance, ShuffleStageInputAnalysis}
+import com.nvidia.spark.rapids.tool.profiling.{DataSourceProfileResult, PySparkMemoryEvidence, ShuffleInputProvenance, ShuffleStageInputAnalysis, SkipMergeShuffleEvidence}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.tool.plangraph.ToolsPlanGraph
@@ -217,6 +217,10 @@ class QualAppSummaryInfoProvider(
     sqlAnalyzer
       .map(_.shuffleStageInputAnalysis)
       .getOrElse(ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Estimated))
+  }
+
+  override lazy val getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = {
+    SkipMergeShuffleEvidence.fromQualificationApp(appInfo, rawAggMetrics.stageAggs)
   }
 
   override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = {

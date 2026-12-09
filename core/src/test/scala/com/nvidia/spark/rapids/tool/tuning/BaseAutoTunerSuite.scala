@@ -59,7 +59,8 @@ class AppInfoProviderMockTest(val maxInput: Double,
       ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
     val gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
     val largestCpuShuffleReadStage: Option[(Long, Long)] = None,
-    val parquetFileScanInputP95: Option[Long] = None)
+    val parquetFileScanInputP95: Option[Long] = None,
+    val skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None)
     extends BaseProfilingAppSummaryInfoProvider {
   override def isAppInfoAvailable = true
   override def getMaxFileScanInput: Option[Double] =
@@ -88,6 +89,8 @@ class AppInfoProviderMockTest(val maxInput: Double,
   override def getMaxColumnarExchangeDataSizeBytes: Option[Long] = maxColumnarExchangeDataSizeBytes
   override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = pySparkMemoryEvidence
   override def hasSqlCacheEvidence: Boolean = hasSqlCache
+  override def getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] =
+    skipMergeShuffleEvidence
   override def getShuffleStageInputAnalysis: ShuffleStageInputAnalysis = shuffleStageInputAnalysis
   override def getGpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = gpuStageAggMetrics
   var sourceSparkRuntime: Option[SparkRuntime.SparkRuntime] = None
@@ -167,14 +170,16 @@ abstract class BaseAutoTunerSuite extends AnyFunSuite with BeforeAndAfterEach
         ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
       gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
       largestCpuShuffleReadStage: Option[(Long, Long)] = None,
-      parquetFileScanInputP95: Option[Long] = None
+      parquetFileScanInputP95: Option[Long] = None,
+      skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None
   ): AppInfoProviderMockTest = {
     new AppInfoProviderMockTest(maxInput, spilledMetrics, jvmGCFractions, propsFromLog,
       sparkVersion, rapidsJars, distinctLocationPct, redundantReadSize, meanInput, meanShuffleRead,
       shuffleStagesWithPosSpilling, shuffleSkewStages, scanStagesWithGpuOom,
       gpuShuffleStagesWithContainerOom, maxColumnarExchangeDataSizeBytes,
       maxFileScanInputOverride, pySparkMemoryEvidence, hasSqlCache, shuffleStageInputAnalysis,
-      gpuStageAggMetrics, largestCpuShuffleReadStage, parquetFileScanInputP95)
+      gpuStageAggMetrics, largestCpuShuffleReadStage, parquetFileScanInputP95,
+      skipMergeShuffleEvidence)
   }
 
   /**
