@@ -143,7 +143,8 @@ object SkipMergeShufflePolicy {
   private val BYTES_PER_MIB: Double = 1024.0 * 1024.0
   private val MIN_SMALL_MAP_TASKS: Int = 64
   private val SMALL_MAP_AMPLIFICATION_LIMIT: Double = 4.0
-  private val SMALL_MAP_BUDGET_FRACTION: Double = 0.7
+  private val SMALL_MAP_BUDGET_FRACTION: Double = 0.6
+  private val MIN_ABSOLUTE_SHUFFLE_PER_EXEC_MIB: Double = 16.0
   private val SPILL_BUDGET_SAFETY_FACTOR: Double = 0.7
   private val HIGH_FANOUT_WRITE_TIME_CUTOFF: Double = 0.10
 
@@ -299,15 +300,22 @@ object SkipMergeShufflePolicy {
     }
 
     val minShufflePerExecMB = config.minShufflePerExecutorBytes.toDouble / BYTES_PER_MIB
-    if (targetExecutors > 0 &&
-        estMaxSqlWritePerExecMB < minShufflePerExecMB &&
-        ev.shuffleTimeRatio < config.minShuffleTimeRatio &&
-        !input.shuffleSyncEnabled) {
-      val timePct = math.round(ev.shuffleTimeRatio * 100.0)
-      return SkipMergeDecision.Block(
-        s"Shuffle volume (~${estMaxSqlWritePerExecMB.toLong}m/executor) and shuffle time share " +
-          s"($timePct%) are too small for skipMerge to provide meaningful benefit.",
-        isStabilityRisk = false)
+    val absoluteMinShuffleMB = math.min(minShufflePerExecMB, MIN_ABSOLUTE_SHUFFLE_PER_EXEC_MIB)
+    if (targetExecutors > 0 && !input.shuffleSyncEnabled) {
+      if (estMaxSqlWritePerExecMB < absoluteMinShuffleMB) {
+        return SkipMergeDecision.Block(
+          s"Shuffle volume (~${estMaxSqlWritePerExecMB.toLong}m/executor) is below the " +
+            s"${absoluteMinShuffleMB.toLong}m floor for skipMerge to provide meaningful benefit.",
+          isStabilityRisk = false)
+      }
+      if (estMaxSqlWritePerExecMB < minShufflePerExecMB &&
+          ev.shuffleTimeRatio < config.minShuffleTimeRatio) {
+        val timePct = math.round(ev.shuffleTimeRatio * 100.0)
+        return SkipMergeDecision.Block(
+          s"Shuffle volume (~${estMaxSqlWritePerExecMB.toLong}m/executor) and shuffle time " +
+            s"share ($timePct%) are too small for skipMerge to provide meaningful benefit.",
+          isStabilityRisk = false)
+      }
     }
 
     if (ev.hasLargeHighFanoutRemoteStage &&

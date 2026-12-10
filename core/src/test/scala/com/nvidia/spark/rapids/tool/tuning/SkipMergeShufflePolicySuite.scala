@@ -266,10 +266,10 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
 
     val tinyShuffle = SkipMergeShufflePolicy.evaluate(
       healthyInput(evidence = Some(healthyEvidence(
-        totalShuffleWriteBytes = 20L * MiB,
-        maxSqlShuffleWriteBytes = 20L * MiB,
-        maxStageShuffleWriteBytes = 20L * MiB,
-        maxSqlAllocatedFootprintBytes = 64L * MiB,
+        totalShuffleWriteBytes = 64L * MiB,
+        maxSqlShuffleWriteBytes = 64L * MiB,
+        maxStageShuffleWriteBytes = 64L * MiB,
+        maxSqlAllocatedFootprintBytes = 128L * MiB,
         totalShuffleWriteTimeMs = 100L,
         totalShuffleReadFetchWaitTimeMs = 50L,
         totalStageRunTimeMs = 100000L))))
@@ -289,6 +289,22 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
           totalShuffleReadFetchWaitTimeMs = 50L,
           totalStageRunTimeMs = 100000L))))
     syncShuffle.shouldEnable shouldBe true
+
+    // Tiny shuffle volume (< 16m/exec) is blocked even if CPU shuffle time ratio >= 5%
+    val tinyHighTimeRatio = SkipMergeShufflePolicy.evaluate(
+      healthyInput(evidence = Some(healthyEvidence(
+        totalShuffleWriteBytes = 8L * MiB,
+        maxSqlShuffleWriteBytes = 8L * MiB,
+        maxStageShuffleWriteBytes = 8L * MiB,
+        maxSqlAllocatedFootprintBytes = 64L * MiB,
+        smallMapTaskCount = 2,
+        totalShuffleMapTaskCount = 2,
+        maxSqlShuffleMapTasks = 2,
+        totalShuffleWriteTimeMs = 7000L,
+        totalShuffleReadFetchWaitTimeMs = 1000L,
+        totalStageRunTimeMs = 100000L))))
+    tinyHighTimeRatio.shouldEnable shouldBe false
+    tinyHighTimeRatio.asInstanceOf[SkipMergeDecision.Block].reason should include("floor")
 
     // High-fanout remote read from large map with low write-time share is blocked
     val highFanout = SkipMergeShufflePolicy.evaluate(
