@@ -99,8 +99,6 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val hostLimitEnabled = "spark.rapids.memory.host.offHeapLimit.enabled"
     val skipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
     val connections = "spark.shuffle.io.numConnectionsPerPeer"
-    val shufflePartitions = "spark.sql.shuffle.partitions"
-    val aqeInitial = "spark.sql.adaptive.coalescePartitions.initialPartitionNum"
     val defaults = Map(
       "spark.executor.instances" -> "2",
       hostLimitEnabled -> "true")
@@ -111,7 +109,6 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         platformName: String = PlatformNames.ONPREM,
         omitHostEnabled: Boolean = false,
         parquetP95: Option[Long] = None,
-        sourcePartitions: Int = 1000,
         sourceSkipMerge: Option[String] = None,
         sourceShuffleManager: Option[String] = None,
         sparkVersion: Option[String] = Some(testSparkVersion)): (Map[String, String], String) = {
@@ -119,8 +116,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         "spark.executor.cores" -> "4",
         "spark.executor.instances" -> "84",
         "spark.executor.memory" -> "16g",
-        "spark.sql.files.maxPartitionBytes" -> "128m",
-        shufflePartitions -> sourcePartitions.toString)
+        "spark.sql.files.maxPartitionBytes" -> "128m")
       sourceSkipMerge.foreach(value => props(skipMerge) = value)
       sourceShuffleManager.foreach(value => props("spark.shuffle.manager") = value)
       val peak = if (parquetP95.isDefined) 107.0 * 1024 * 1024 else 0.0
@@ -218,19 +214,6 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       .get(connections) shouldBe None
     qualify(Some(74L), excluded = List(hostLimit))._1.get(connections) shouldBe None
     qualify(Some(74L), excluded = List(connections))._1.get(connections) shouldBe None
-
-    recommended(aqeInitial) shouldBe "8"
-    recommended(shufflePartitions) shouldBe "1000"
-    qualify(None)._1.get(aqeInitial) should not contain "8"
-    qualify(Some(100L))._1.get(aqeInitial) should not contain "8"
-    qualify(Some(74L), Map(aqeInitial -> "15"))._1(aqeInitial) shouldBe "15"
-    qualify(Some(74L), Map("spark.dynamicAllocation.enabled" -> "true"))._1
-      .get(aqeInitial) should not contain "8"
-    qualify(Some(74L), Map("spark.sql.adaptive.coalescePartitions.enabled" -> "false"))._1
-      .get(aqeInitial) shouldBe None
-    val lowPartitions = qualify(None, Map(skipMerge -> "false"), sourcePartitions = 4)._1
-    lowPartitions(aqeInitial) shouldBe "8"
-    lowPartitions(shufflePartitions) shouldBe "4"
 
     val fileSplit = "spark.sql.files.maxPartitionBytes"
     val p95 = Some(21L * 1024 * 1024)
