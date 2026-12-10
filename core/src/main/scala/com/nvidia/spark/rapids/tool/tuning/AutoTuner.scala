@@ -1867,6 +1867,12 @@ abstract class AutoTuner(
       .getOrElse(0.5)
     val shuffleSyncEnabled = getPropertyValue("spark.shuffle.sync")
       .exists(_.trim.equalsIgnoreCase("true"))
+    val targetBatchSizeBytes = getPropertyValue(GpuBatchAndConcurrencyKeys.BatchSizeBytes) match {
+      case Some(raw) =>
+        RuntimeConfigParser.parsePositiveBytes(raw).map(_.bytes).getOrElse(0L)
+      case None =>
+        SkipMergeShuffleEvidence.DEFAULT_TARGET_BATCH_SIZE_BYTES
+    }
 
     SkipMergePolicyInput(
       hasSqlCacheEvidence = appInfoProvider.hasSqlCacheEvidence,
@@ -1885,7 +1891,8 @@ abstract class AutoTuner(
       targetExecutors = resolveSkipMergeTargetExecutors,
       partialFileMemoryThreshold = partialFileMemThreshold,
       shuffleSyncEnabled = shuffleSyncEnabled,
-      evidence = appInfoProvider.getSkipMergeShuffleEvidence
+      evidence = appInfoProvider.getSkipMergeShuffleEvidence,
+      targetBatchSizeBytes = targetBatchSizeBytes
     )
   }
 
@@ -2314,6 +2321,8 @@ abstract class AutoTuner(
       adjustment.needsTelemetryRetry && pySparkMemoryTuningPolicy.recommendTelemetryConfigs)
       .foreach(_ => recommendPySparkTelemetrySettings())
     pySparkMemoryAdjustment.flatMap(_.guidance).foreach(appendComment)
+    appendRecommendation(GpuBatchAndConcurrencyKeys.BatchSizeBytes,
+      configProvider.getEntry("BATCH_SIZE_BYTES").getDefault)
 
     // only if we were able to figure out a node type to recommend do we make
     // specific recommendations
@@ -2337,6 +2346,11 @@ abstract class AutoTuner(
         appendRecommendation(concGpuTasksKey, calculateLegacyConcurrentGpuTasks())
       }
       val execCores = platform.recommendedClusterInfo.map(_.coresPerExecutor).getOrElse(1)
+      configureShuffleReaderWriterNumThreads(execCores)
+      configureMultiThreadedReaders(execCores)
+      recommendDynamicAllocationConfigs(execCores)
+      // TODO: Should we recommend AQE even if cluster properties are not enabled?
+      recommendAQEProperties()
       val availableMemPerExec =
         platform.recommendedWorkerNode.map(_.getMemoryPerExec).getOrElse(0.0)
       if (availableMemPerExec > 0.0) {
@@ -2415,16 +2429,9 @@ abstract class AutoTuner(
         logInfo("Available memory per exec is not specified")
         addMissingMemoryComments()
       }
-      configureShuffleReaderWriterNumThreads(execCores)
-      configureMultiThreadedReaders(execCores)
-      recommendDynamicAllocationConfigs(execCores)
-      // TODO: Should we recommend AQE even if cluster properties are not enabled?
-      recommendAQEProperties()
     } else {
       addDefaultComments()
     }
-    appendRecommendation(GpuBatchAndConcurrencyKeys.BatchSizeBytes,
-      configProvider.getEntry("BATCH_SIZE_BYTES").getDefault)
     appendRecommendation("spark.locality.wait",
       configProvider.getEntry("LOCALITY_WAIT").getDefault)
     recommendPySparkMemoryReservationConfig()

@@ -113,7 +113,8 @@ case class SkipMergePolicyInput(
     targetExecutors: Int,
     partialFileMemoryThreshold: Double,
     shuffleSyncEnabled: Boolean,
-    evidence: Option[SkipMergeShuffleEvidence])
+    evidence: Option[SkipMergeShuffleEvidence],
+    targetBatchSizeBytes: Long = SkipMergeShuffleEvidence.DEFAULT_TARGET_BATCH_SIZE_BYTES)
 
 sealed trait SkipMergeDecision {
   def shouldEnable: Boolean
@@ -201,11 +202,21 @@ object SkipMergeShufflePolicy {
 
     val estMaxTaskWriteBytes = (ev.maxTaskShuffleWriteBytes.toDouble * config.cpuToGpuSizeFactor)
       .toLong
-    if (estMaxTaskWriteBytes >= config.maxSingleTaskWriteBytes) {
-      val mb = estMaxTaskWriteBytes / (1024L * 1024L)
+    val canSplitAcrossBatchHandles =
+      !input.hasShuffleSkew &&
+        !ev.hasLargeSinglePartitionShuffle &&
+        input.targetBatchSizeBytes > 0L &&
+        ev.maxStageShuffleReadTasks > 1
+    val estMaxHandleWriteBytes = if (canSplitAcrossBatchHandles) {
+      math.min(estMaxTaskWriteBytes, input.targetBatchSizeBytes)
+    } else {
+      estMaxTaskWriteBytes
+    }
+    if (estMaxHandleWriteBytes >= config.maxSingleTaskWriteBytes) {
+      val mb = estMaxHandleWriteBytes / (1024L * 1024L)
       return SkipMergeDecision.Block(
-        s"Largest map task shuffle write (~${mb}m) approaches the 2g partial-file host buffer " +
-          "limit, risking spill and expansion overhead.",
+        s"Largest partial-file shuffle handle (~${mb}m) approaches the 2g partial-file host " +
+          "buffer limit, risking spill and expansion overhead.",
         isStabilityRisk = true)
     }
 
@@ -217,12 +228,22 @@ object SkipMergeShufflePolicy {
         isStabilityRisk = true)
     }
 
+    val estBatchWriteBytes = if (input.targetBatchSizeBytes > 0L) {
+      math.max(1L,
+        (input.targetBatchSizeBytes.toDouble *
+          SkipMergeShuffleEvidence.MULTI_BATCH_WRITE_TO_BATCH_RATIO).toLong)
+    } else {
+      0L
+    }
+    val estMaxSqlPartialFiles = ev.estimateMaxSqlPartialFiles(
+      estBatchWriteBytes, config.cpuToGpuSizeFactor)
+
     val targetExecutors = input.targetExecutors
     if (targetExecutors > 0) {
-      val estFilesPerExec = ev.maxSqlShuffleMapTasks.toDouble / targetExecutors.toDouble
+      val estFilesPerExec = estMaxSqlPartialFiles.toDouble / targetExecutors.toDouble
       if (estFilesPerExec > config.maxPartialFilesPerExecutor) {
         return SkipMergeDecision.Block(
-          s"Worst SQL execution produces ~${estFilesPerExec.toInt} shuffle map outputs per " +
+          s"Worst SQL execution produces ~${estFilesPerExec.toInt} partial shuffle files per " +
             s"executor (limit ${config.maxPartialFilesPerExecutor}); skipping skipMerge to " +
             "avoid open file-descriptor pressure if partial files spill.",
           isStabilityRisk = true)
@@ -318,7 +339,15 @@ object SkipMergeShufflePolicy {
       }
     }
 
-    if (ev.hasLargeHighFanoutRemoteStage &&
+    val hasTargetHighFanoutRemoteStage = if (targetExecutors > 0) {
+      val targetRemoteReadRatio = (targetExecutors - 1).toDouble / targetExecutors.toDouble
+      estMaxTaskWriteBytes >= SkipMergeShuffleEvidence.LARGE_MAP_WRITE_BYTES &&
+        ev.maxStageShuffleReadTasks >= SkipMergeShuffleEvidence.HIGH_FANOUT_REDUCE_TASKS &&
+        targetRemoteReadRatio >= SkipMergeShuffleEvidence.HIGH_REMOTE_READ_RATIO
+    } else {
+      ev.hasLargeHighFanoutRemoteStage
+    }
+    if (hasTargetHighFanoutRemoteStage &&
         ev.shuffleWriteTimeRatio < HIGH_FANOUT_WRITE_TIME_CUTOFF) {
       return SkipMergeDecision.Block(
         "High-fanout remote shuffle reads from large map outputs risk 64 KiB heap-copy and " +
@@ -327,7 +356,7 @@ object SkipMergeShufflePolicy {
     }
 
     val signals = ArrayBuffer.empty[String]
-    if (ev.hasEstimatedMultiBatchMap) {
+    if (ev.hasEstimatedMultiBatchMap || estMaxSqlPartialFiles > ev.maxSqlShuffleMapTasks.toLong) {
       signals += "multi-batch map outputs"
     }
     if (input.shuffleSyncEnabled) {

@@ -24,7 +24,7 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.{ShuffleDiskSavingsSummary, SparkRapidsShuffleDiskSavingsEvent}
 import com.nvidia.spark.rapids.tool.{EventLogPathProcessor, GpuTypes, PlatformFactory, PlatformNames, ToolTestUtils}
 import com.nvidia.spark.rapids.tool.analysis.AppSparkMetricsAnalyzer
-import com.nvidia.spark.rapids.tool.profiling.SkipMergeShuffleEvidence
+import com.nvidia.spark.rapids.tool.profiling.{SkipMergeShuffleEvidence, SqlShuffleSummary}
 import com.nvidia.spark.rapids.tool.qualification.PluginTypeChecker
 import com.nvidia.spark.rapids.tool.tuning.config.{QualTuningConfigProvider, TuningConfigEntry, TuningConfigProvider}
 import org.apache.hadoop.conf.Configuration
@@ -61,7 +61,9 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       hasFetchFailedOrFdFailure: Boolean = false,
       hasEstimatedMultiBatchMap: Boolean = true,
       maxStageShuffleReadTasks: Int = 200,
-      hasLargeHighFanoutRemoteStage: Boolean = false): SkipMergeShuffleEvidence = {
+      hasLargeHighFanoutRemoteStage: Boolean = false,
+      sqlShuffleSummaries: Seq[SqlShuffleSummary] = Seq.empty,
+      hasLargeSinglePartitionShuffle: Boolean = false): SkipMergeShuffleEvidence = {
     SkipMergeShuffleEvidence(
       totalShuffleWriteBytes = totalShuffleWriteBytes,
       totalShuffleReadBytes = totalShuffleReadBytes,
@@ -82,7 +84,9 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       hasFetchFailedOrFdFailure = hasFetchFailedOrFdFailure,
       hasEstimatedMultiBatchMap = hasEstimatedMultiBatchMap,
       maxStageShuffleReadTasks = maxStageShuffleReadTasks,
-      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage
+      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage,
+      sqlShuffleSummaries = sqlShuffleSummaries,
+      hasLargeSinglePartitionShuffle = hasLargeSinglePartitionShuffle
     )
   }
 
@@ -99,7 +103,8 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       targetExecutors: Int = 2,
       partialFileMemoryThreshold: Double = 0.5,
       shuffleSyncEnabled: Boolean = false,
-      evidence: Option[SkipMergeShuffleEvidence] = Some(healthyEvidence())
+      evidence: Option[SkipMergeShuffleEvidence] = Some(healthyEvidence()),
+      targetBatchSizeBytes: Long = 1L * GiB
   ): SkipMergePolicyInput = {
     SkipMergePolicyInput(
       hasSqlCacheEvidence = hasSqlCacheEvidence,
@@ -114,7 +119,8 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       targetExecutors = targetExecutors,
       partialFileMemoryThreshold = partialFileMemoryThreshold,
       shuffleSyncEnabled = shuffleSyncEnabled,
-      evidence = evidence
+      evidence = evidence,
+      targetBatchSizeBytes = targetBatchSizeBytes
     )
   }
 
@@ -194,15 +200,45 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     rddDecision.asInstanceOf[SkipMergeDecision.Block].reason should include("Non-SQL")
   }
 
-  test("SkipMergeShufflePolicy blocks 2g single-task cliff, skew, and FD pressure") {
-    val hugeTaskDecision = SkipMergeShufflePolicy.evaluate(
-      healthyInput(evidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1600L * MiB))))
-    hugeTaskDecision.shouldEnable shouldBe false
-    hugeTaskDecision.asInstanceOf[SkipMergeDecision.Block].reason should include("2g")
+  test("SkipMergeShufflePolicy models multi-batch handle 2g cliff, skew, and FD pressure") {
+    // Unskewed multi-partition map task writing 1600m splits across <=1g batch handles
+    val splitAcrossBatches = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetBatchSizeBytes = 1L * GiB,
+        evidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1600L * MiB))))
+    splitAcrossBatches.shouldEnable shouldBe true
 
+    // Same 1600m map task with 2g batchSizeBytes can reach 1600m in one handle -> blocked
+    val hugeBatchHandle = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetBatchSizeBytes = 2L * GiB,
+        evidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1600L * MiB))))
+    hugeBatchHandle.shouldEnable shouldBe false
+    hugeBatchHandle.asInstanceOf[SkipMergeDecision.Block].reason should include("2g")
+
+    // Single-partition shuffle merges all batches into one handle -> blocked even at 1g batch
+    val singlePartCliff = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetBatchSizeBytes = 1L * GiB,
+        evidence = Some(healthyEvidence(
+          maxTaskShuffleWriteBytes = 1600L * MiB,
+          hasLargeSinglePartitionShuffle = true))))
+    singlePartCliff.shouldEnable shouldBe false
+    singlePartCliff.asInstanceOf[SkipMergeDecision.Block].reason should include("2g")
+
+    // Unknown batchSizeBytes fails closed on large map task
+    val unknownBatchCliff = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetBatchSizeBytes = 0L,
+        evidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1600L * MiB))))
+    unknownBatchCliff.shouldEnable shouldBe false
+    unknownBatchCliff.asInstanceOf[SkipMergeDecision.Block].reason should include("2g")
+
+    // Skewed batches merge into the same partition handle -> blocked even at 1g batchSizeBytes
     val skewDecision = SkipMergeShufflePolicy.evaluate(
       healthyInput(
         hasShuffleSkew = true,
+        targetBatchSizeBytes = 1L * GiB,
         evidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1100L * MiB))))
     skewDecision.shouldEnable shouldBe false
     skewDecision.asInstanceOf[SkipMergeDecision.Block].reason should include("skew")
@@ -213,6 +249,44 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
         evidence = Some(healthyEvidence(maxSqlShuffleMapTasks = 4500))))
     fdDecision.shouldEnable shouldBe false
     fdDecision.asInstanceOf[SkipMergeDecision.Block].reason should include("file-descriptor")
+
+    // Multi-batch FD amplification: 1200 map tasks x 4 batches (2g / 512m) = 4800 handles
+    // -> 2400/executor > 2000 limit, even though mapTasks/executor is only 600.
+    val multiBatchFdBlock = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        hostLimitMB = 512L * 1024L,
+        effectivePinnedMB = 32L * 1024L,
+        targetExecutors = 2,
+        targetBatchSizeBytes = 1L * GiB,
+        evidence = Some(healthyEvidence(
+          maxSqlShuffleWriteBytes = 400L * GiB,
+          maxStageShuffleWriteBytes = 200L * GiB,
+          maxSqlShuffleMapTasks = 1200,
+          maxTaskShuffleWriteBytes = 1400L * MiB,
+          sqlShuffleSummaries = Seq(SqlShuffleSummary(
+            mapTasks = 1200,
+            writeBytes = 400L * GiB,
+            largeTaskWriteGroups = Seq((2L * GiB, 1200))))))))
+    multiBatchFdBlock.shouldEnable shouldBe false
+    multiBatchFdBlock.asInstanceOf[SkipMergeDecision.Block].reason should include("file-descriptor")
+
+    // With 2g batchSizeBytes (1g compressed per batch), each 2g task needs 2 handles -> 1200/exec
+    val largerBatchFdOk = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        hostLimitMB = 512L * 1024L,
+        effectivePinnedMB = 32L * 1024L,
+        targetExecutors = 2,
+        targetBatchSizeBytes = 2L * GiB,
+        evidence = Some(healthyEvidence(
+          maxSqlShuffleWriteBytes = 400L * GiB,
+          maxStageShuffleWriteBytes = 200L * GiB,
+          maxSqlShuffleMapTasks = 1200,
+          maxTaskShuffleWriteBytes = 1400L * MiB,
+          sqlShuffleSummaries = Seq(SqlShuffleSummary(
+            mapTasks = 1200,
+            writeBytes = 400L * GiB,
+            largeTaskWriteGroups = Seq((2L * GiB, 1200))))))))
+    largerBatchFdOk.shouldEnable shouldBe true
   }
 
   test("SkipMergeShufflePolicy blocks SQL memory overrun and small-map amplification") {
@@ -306,14 +380,46 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     tinyHighTimeRatio.shouldEnable shouldBe false
     tinyHighTimeRatio.asInstanceOf[SkipMergeDecision.Block].reason should include("floor")
 
-    // High-fanout remote read from large map with low write-time share is blocked
-    val highFanout = SkipMergeShufflePolicy.evaluate(
-      healthyInput(evidence = Some(healthyEvidence(
-        hasLargeHighFanoutRemoteStage = true,
-        totalShuffleWriteTimeMs = 3000L,
-        totalStageRunTimeMs = 100000L))))
-    highFanout.shouldEnable shouldBe false
-    highFanout.asInstanceOf[SkipMergeDecision.Block].reason should include("High-fanout")
+    // High-fanout remote read uses targetExecutors remote ratio (7/8 = 0.875 >= 0.85)
+    val highFanoutOnLargeGpuCluster = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetExecutors = 8,
+        evidence = Some(healthyEvidence(
+          maxTaskShuffleWriteBytes = 600L * MiB,
+          maxStageShuffleReadTasks = 600,
+          maxRemoteReadRatio = 0.5,
+          hasLargeHighFanoutRemoteStage = false,
+          totalShuffleWriteTimeMs = 3000L,
+          totalStageRunTimeMs = 100000L))))
+    highFanoutOnLargeGpuCluster.shouldEnable shouldBe false
+    highFanoutOnLargeGpuCluster.asInstanceOf[SkipMergeDecision.Block].reason should
+      include("High-fanout")
+
+    // Source CPU high remote ratio (20 CPU executors) is NOT falsely blocked on 2 GPU executors
+    // where target remote read ratio drops to 0.5 (< 0.85)
+    val cpuHighFanoutMigratedToSmallGpuCluster = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetExecutors = 2,
+        evidence = Some(healthyEvidence(
+          maxTaskShuffleWriteBytes = 600L * MiB,
+          maxStageShuffleReadTasks = 600,
+          maxRemoteReadRatio = 0.95,
+          hasLargeHighFanoutRemoteStage = true,
+          totalShuffleWriteTimeMs = 3000L,
+          totalStageRunTimeMs = 100000L))))
+    cpuHighFanoutMigratedToSmallGpuCluster.shouldEnable shouldBe true
+
+    // Unknown targetExecutors falls back to source hasLargeHighFanoutRemoteStage
+    val highFanoutUnknownTarget = SkipMergeShufflePolicy.evaluate(
+      healthyInput(
+        targetExecutors = 0,
+        evidence = Some(healthyEvidence(
+          hasLargeHighFanoutRemoteStage = true,
+          totalShuffleWriteTimeMs = 3000L,
+          totalStageRunTimeMs = 100000L))))
+    highFanoutUnknownTarget.shouldEnable shouldBe false
+    highFanoutUnknownTarget.asInstanceOf[SkipMergeDecision.Block].reason should
+      include("High-fanout")
   }
 
   test("SkipMergePolicyConfig loads defaults and user overrides from TuningConfigProvider") {
@@ -404,6 +510,16 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       enforced = Map(skipMerge -> "true"))
     enforcedRecs(skipMerge) shouldBe "true"
     enforcedComments should include("heuristic checks flagged a risk")
+
+    // 5. Pipeline ordering: skipMerge observes recommended/enforced batchSizeBytes
+    val largeUnskewedEvidence = Some(healthyEvidence(maxTaskShuffleWriteBytes = 1600L * MiB))
+    val (defaultBatchRecs, _) = runQualification(evidence = largeUnskewedEvidence)
+    defaultBatchRecs(skipMerge) shouldBe "true"
+    val (largeBatchRecs, largeBatchComments) = runQualification(
+      evidence = largeUnskewedEvidence,
+      enforced = Map("spark.rapids.sql.batchSizeBytes" -> "2g"))
+    largeBatchRecs.get(skipMerge) shouldBe None
+    largeBatchComments should include("2g partial-file host buffer limit")
   }
 
   test("EventProcessorBase records SparkRapidsShuffleDiskSavingsEvent into AppBase") {

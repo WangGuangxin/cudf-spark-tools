@@ -20,6 +20,29 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.rapids.tool.qualification.QualificationAppInfo
 
+case class SqlShuffleSummary(
+    mapTasks: Int,
+    writeBytes: Long,
+    largeTaskWriteGroups: Seq[(Long, Int)] = Seq.empty) {
+
+  def estimatePartialFiles(
+      batchWriteBytes: Long,
+      cpuToGpuSizeFactor: Double): Long = {
+    if (batchWriteBytes <= 0L) {
+      mapTasks.toLong
+    } else {
+      val extraHandles = largeTaskWriteGroups.foldLeft(0L) { case (acc, (bytes, count)) =>
+        val estTaskWrite = bytes.toDouble * cpuToGpuSizeFactor
+        val batchesPerTask =
+          math.max(1L, math.ceil(estTaskWrite / batchWriteBytes.toDouble).toLong)
+        val extra = (batchesPerTask - 1L) * count.toLong
+        SkipMergeShuffleEvidence.saturatingAdd(acc, extra)
+      }
+      SkipMergeShuffleEvidence.saturatingAdd(mapTasks.toLong, extraHandles)
+    }
+  }
+}
+
 /**
  * Aggregated shuffle evidence extracted from an event log to evaluate whether enabling
  * `spark.rapids.shuffle.multithreaded.skipMerge` is safe and likely to improve performance.
@@ -44,7 +67,25 @@ case class SkipMergeShuffleEvidence(
     hasFetchFailedOrFdFailure: Boolean,
     hasEstimatedMultiBatchMap: Boolean,
     maxStageShuffleReadTasks: Int,
-    hasLargeHighFanoutRemoteStage: Boolean) {
+    hasLargeHighFanoutRemoteStage: Boolean,
+    sqlShuffleSummaries: Seq[SqlShuffleSummary] = Seq.empty,
+    hasLargeSinglePartitionShuffle: Boolean = false) {
+
+  def estimateMaxSqlPartialFiles(
+      batchWriteBytes: Long,
+      cpuToGpuSizeFactor: Double): Long = {
+    if (batchWriteBytes <= 0L) {
+      maxSqlShuffleMapTasks.toLong
+    } else if (sqlShuffleSummaries.nonEmpty) {
+      sqlShuffleSummaries.iterator
+        .map(_.estimatePartialFiles(batchWriteBytes, cpuToGpuSizeFactor))
+        .foldLeft(maxSqlShuffleMapTasks.toLong)(math.max)
+    } else {
+      val estTotalWrite = maxSqlShuffleWriteBytes.toDouble * cpuToGpuSizeFactor
+      val minBatchesFromVolume = math.ceil(estTotalWrite / batchWriteBytes.toDouble).toLong
+      math.max(maxSqlShuffleMapTasks.toLong, minBatchesFromVolume)
+    }
+  }
 
   def nonSqlShuffleWriteRatio: Double = {
     if (totalShuffleWriteBytes > 0L) {
@@ -89,8 +130,11 @@ object SkipMergeShuffleEvidence {
   val LARGE_MAP_WRITE_BYTES: Long = 512L * 1024L * 1024L
   val HIGH_FANOUT_REDUCE_TASKS: Int = 500
   val HIGH_REMOTE_READ_RATIO: Double = 0.85
+  val DEFAULT_TARGET_BATCH_SIZE_BYTES: Long = 1024L * 1024L * 1024L
+  val MULTI_BATCH_WRITE_TO_BATCH_RATIO: Double = 0.5
   private val DEFAULT_MULTI_BATCH_INPUT_BYTES: Long = 1024L * 1024L * 1024L
   private val DEFAULT_MULTI_BATCH_WRITE_BYTES: Long = 512L * 1024L * 1024L
+  private val MIN_LARGE_MAP_TASK_RECORD_BYTES: Long = 64L * 1024L * 1024L
 
   private val CRITICAL_FAILURE_MARKERS: Seq[String] = Seq(
     "fetchfailed",
@@ -103,7 +147,8 @@ object SkipMergeShuffleEvidence {
   private case class SqlShuffleTotals(
       var writeBytes: Long = 0L,
       var allocatedFootprintBytes: Long = 0L,
-      var mapTasks: Int = 0)
+      var mapTasks: Int = 0,
+      largeTaskWriteGroups: mutable.ArrayBuffer[(Long, Int)] = mutable.ArrayBuffer.empty)
 
   private def isCriticalFailureReason(reason: String): Boolean = {
     if (reason == null || reason.isEmpty) {
@@ -114,7 +159,7 @@ object SkipMergeShuffleEvidence {
     }
   }
 
-  private def saturatingAdd(a: Long, b: Long): Long = {
+  private[profiling] def saturatingAdd(a: Long, b: Long): Long = {
     val sum = a + b
     if (b > 0L && sum < a) Long.MaxValue else sum
   }
@@ -154,6 +199,7 @@ object SkipMergeShuffleEvidence {
     var maxStageShuffleReadTasks = 0
     var hasHighFanoutRemoteReadStage = false
     var hasEstimatedMultiBatchMap = false
+    var hasLargeSinglePartitionShuffle = false
 
     val sqlTotals = mutable.HashMap.empty[Long, SqlShuffleTotals]
 
@@ -184,6 +230,9 @@ object SkipMergeShuffleEvidence {
             remoteRatio >= HIGH_REMOTE_READ_RATIO) {
           hasHighFanoutRemoteReadStage = true
         }
+        if (row.srTotalBytesReadSum >= LARGE_MAP_WRITE_BYTES && row.numTasks == 1) {
+          hasLargeSinglePartitionShuffle = true
+        }
       }
 
       if (row.swBytesWrittenSum > 0L) {
@@ -194,6 +243,7 @@ object SkipMergeShuffleEvidence {
 
         var stageAllocatedFootprint = 0L
         var stageMapTasks = 0
+        val stageLargeTaskWriteGroups = mutable.ArrayBuffer.empty[(Long, Int)]
         if (tasks.nonEmpty) {
           tasks.foreach { t =>
             stageMapTasks += 1
@@ -203,6 +253,9 @@ object SkipMergeShuffleEvidence {
             }
             if (t.sw_bytesWritten < SMALL_MAP_TASK_BYTES) {
               smallMapTaskCount += 1
+            }
+            if (t.sw_bytesWritten >= MIN_LARGE_MAP_TASK_RECORD_BYTES) {
+              stageLargeTaskWriteGroups += ((t.sw_bytesWritten, 1))
             }
             val taskAlloc = math.max(
               INITIAL_PARTIAL_BUFFER_BYTES,
@@ -223,6 +276,9 @@ object SkipMergeShuffleEvidence {
           if (avgTaskWrite < SMALL_MAP_TASK_BYTES) {
             smallMapTaskCount += stageMapTasks
           }
+          if (avgTaskWrite >= MIN_LARGE_MAP_TASK_RECORD_BYTES) {
+            stageLargeTaskWriteGroups += ((avgTaskWrite, stageMapTasks))
+          }
           val minInitial = stageMapTasks.toLong * INITIAL_PARTIAL_BUFFER_BYTES
           val expanded = (row.swBytesWrittenSum.toDouble * BUFFER_EXPANSION_MARGIN).toLong
           stageAllocatedFootprint = math.max(minInitial, expanded)
@@ -239,6 +295,7 @@ object SkipMergeShuffleEvidence {
             totals.allocatedFootprintBytes =
               saturatingAdd(totals.allocatedFootprintBytes, stageAllocatedFootprint)
             totals.mapTasks += stageMapTasks
+            totals.largeTaskWriteGroups ++= stageLargeTaskWriteGroups
           case None =>
             nonSqlShuffleWriteBytes =
               saturatingAdd(nonSqlShuffleWriteBytes, row.swBytesWrittenSum)
@@ -249,7 +306,7 @@ object SkipMergeShuffleEvidence {
     var maxSqlShuffleWriteBytes = 0L
     var maxSqlAllocatedFootprintBytes = 0L
     var maxSqlShuffleMapTasks = 0
-    sqlTotals.values.foreach { totals =>
+    val sqlShuffleSummaries = sqlTotals.values.map { totals =>
       if (totals.writeBytes > maxSqlShuffleWriteBytes) {
         maxSqlShuffleWriteBytes = totals.writeBytes
       }
@@ -259,7 +316,11 @@ object SkipMergeShuffleEvidence {
       if (totals.mapTasks > maxSqlShuffleMapTasks) {
         maxSqlShuffleMapTasks = totals.mapTasks
       }
-    }
+      SqlShuffleSummary(
+        mapTasks = totals.mapTasks,
+        writeBytes = totals.writeBytes,
+        largeTaskWriteGroups = totals.largeTaskWriteGroups.toSeq)
+    }.toSeq
 
     val hasLargeHighFanoutRemoteStage =
       maxTaskShuffleWriteBytes >= LARGE_MAP_WRITE_BYTES && hasHighFanoutRemoteReadStage
@@ -284,7 +345,9 @@ object SkipMergeShuffleEvidence {
       hasFetchFailedOrFdFailure = hasFetchFailedOrFdFailure,
       hasEstimatedMultiBatchMap = hasEstimatedMultiBatchMap,
       maxStageShuffleReadTasks = maxStageShuffleReadTasks,
-      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage
+      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage,
+      sqlShuffleSummaries = sqlShuffleSummaries,
+      hasLargeSinglePartitionShuffle = hasLargeSinglePartitionShuffle
     ))
   }
 }
