@@ -108,7 +108,6 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         excluded: List[String] = Nil, preserved: List[String] = Nil,
         platformName: String = PlatformNames.ONPREM,
         omitHostEnabled: Boolean = false,
-        parquetP95: Option[Long] = None,
         sourceSkipMerge: Option[String] = None,
         sourceShuffleManager: Option[String] = None,
         sparkVersion: Option[String] = Some(testSparkVersion)): (Map[String, String], String) = {
@@ -119,10 +118,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         "spark.sql.files.maxPartitionBytes" -> "128m")
       sourceSkipMerge.foreach(value => props(skipMerge) = value)
       sourceShuffleManager.foreach(value => props("spark.shuffle.manager") = value)
-      val peak = if (parquetP95.isDefined) 107.0 * 1024 * 1024 else 0.0
-      val info = getMockInfoProvider(peak, Seq(0L), Seq(0.0), props, sparkVersion,
-        largestCpuShuffleReadStage = shuffleGiB.map(n => (1032L, n * 1024 * 1024 * 1024)),
-        parquetFileScanInputP95 = parquetP95)
+      val info = getMockInfoProvider(0, Seq(0L), Seq(0.0), props, sparkVersion,
+        largestCpuShuffleReadStage = shuffleGiB.map(n => (1032L, n * 1024 * 1024 * 1024)))
       val enforced = if (omitHostEnabled) defaults - hostLimitEnabled else defaults
       val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(32), memoryGB = Some(128L),
         gpuCount = Some(1), gpuDevice = Some("l20"), enforcedSparkProperties = enforced ++ overrides,
@@ -214,15 +211,6 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       .get(connections) shouldBe None
     qualify(Some(74L), excluded = List(hostLimit))._1.get(connections) shouldBe None
     qualify(Some(74L), excluded = List(connections))._1.get(connections) shouldBe None
-
-    val fileSplit = "spark.sql.files.maxPartitionBytes"
-    val p95 = Some(21L * 1024 * 1024)
-    val (budgetedScan, scanComments) = qualify(Some(74L), parquetP95 = p95)
-    budgetedScan(pinned) shouldBe "16g"
-    budgetedScan(fileSplit) shouldBe "256m"
-    scanComments should include("CPU Parquet scan task input P95")
-    qualify(Some(74L), Map(pinned -> "16g"), parquetP95 = p95)._1(fileSplit) shouldBe "2g"
-    qualify(Some(74L), Map(fileSplit -> "512m"), parquetP95 = p95)._1(fileSplit) shouldBe "512m"
 
     val cloudOverrides = Map("spark.executor.cores" -> "16",
       "spark.executor.memoryOverhead" -> "16g", "spark.sql.files.maxPartitionBytes" -> "64m")

@@ -2824,56 +2824,6 @@ abstract class AutoTuner(
     appendRecommendationForMemoryMB("spark.sql.files.maxPartitionBytes", recommended)
   }
 
-  /** Refine small Parquet splits after the target pinned pool is known. */
-  private def recommendQualificationParquetSplit(): Unit = {
-    import AutoTuner.{RapidsHostLimitEnabled, RapidsPinnedPoolSize}
-
-    val key = "spark.sql.files.maxPartitionBytes"
-    if (autoTunerHelper != QualificationAutoTunerHelper || ignoreRecommendation(key) ||
-        platform.isPropertyPreserved(key)) {
-      return
-    }
-    val threshold = configProvider.getEntry("TASK_INPUT_SIZE_THRESHOLD")
-    val smallInputMB = threshold.getMinAsMemory(ByteUnit.MiB)
-    val targetInputMB = threshold.getMaxAsMemory(ByteUnit.MiB)
-    val splitCapMB = math.min(2048L,
-      configProvider.getEntry("MAX_PARTITION_BYTES").getMaxAsMemory(ByteUnit.MiB))
-    val respectPinnedBudget = targetUsesSkipMergeShuffle &&
-      getPropertyValue(RapidsHostLimitEnabled).exists(_.trim.equalsIgnoreCase("true")) &&
-      !platform.isPropertyUserOverridden(RapidsPinnedPoolSize)
-    val splitBudgetMB = if (respectPinnedBudget) {
-      for {
-        cluster <- platform.recommendedClusterInfo
-        cpus <- Try(getPropertyValue("spark.task.cpus").getOrElse("1").trim.toInt).toOption
-        if cpus > 0 && cpus <= cluster.coresPerExecutor
-        pinnedMB <- getPropertyValue(RapidsPinnedPoolSize).flatMap(memorySizeMB(_))
-      } yield math.min(splitCapMB, pinnedMB / (2L * (cluster.coresPerExecutor / cpus)))
-    } else {
-      Some(splitCapMB)
-    }
-    for {
-      peak <- appInfoProvider.getMaxFileScanInput if peak / (1024 * 1024) <= targetInputMB
-      p95 <- appInfoProvider.getParquetFileScanInputP95
-      p95MB = p95.toDouble / (1024 * 1024)
-      if p95MB > 0 && p95MB < smallInputMB
-      sourceMB <- memorySizeMB(getPropertyValueFromSource(key).getOrElse("128m"))
-      currentMB <- memorySizeMB(getPropertyValue(key).getOrElse(s"${sourceMB}m"))
-      budgetMB <- splitBudgetMB if budgetMB > currentMB && sourceMB > 0
-      estimateMB = math.min(splitCapMB, math.ceil(sourceMB.toDouble * targetInputMB / p95MB).toLong)
-      roundedMB = math.max(1L, java.lang.Long.highestOneBit(estimateMB - 1L) * 2L)
-      recommendedMB = math.min(budgetMB, roundedMB)
-      if recommendedMB > currentMB
-    } {
-      appendRecommendationForMemoryMB(key, recommendedMB.toString)
-      appendComment(key, s"is set to ${recommendedMB}m using the CPU Parquet scan task input " +
-        f"P95 of $p95MB%.2f MiB against a $targetInputMB%d MiB target.")
-      if (respectPinnedBudget && budgetMB < math.min(splitCapMB, roundedMB)) {
-        appendComment(key, s"is capped at ${budgetMB}m to fit two file partitions per executor " +
-          "task slot within the recommended pinned pool.")
-      }
-    }
-  }
-
   /**
    * Internal method to recommend 'spark.sql.shuffle.partitions' based on spills and skew.
    * This method can be overridden by Profiling/Qualification AutoTuners to provide custom logic.
@@ -3377,7 +3327,6 @@ abstract class AutoTuner(
       calculateJobLevelRecommendations()
       calculateClusterLevelRecommendations()
       recommendShuffleManager()
-      recommendQualificationParquetSplit()
       recommendQualificationShuffleConnections()
       // Final downward-only pass. It runs last so that it sees the effective normal shuffle
       // partition recommendation, and it can only lower that value, never raise it.

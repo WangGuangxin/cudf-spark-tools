@@ -40,10 +40,11 @@ private[tool] object FileScanInputMetrics {
     }.flatten
   }
 
-  def candidateStageIds(
+  def maxInputBytes(
       dataSources: Seq[DataSourceProfileResult],
-      planGraphForSqlVersion: (Long, Int) => Option[ToolsPlanGraph]): Set[Long] = {
-    dataSources.iterator
+      stageMetrics: Seq[StageAggTaskMetricsProfileResult],
+      planGraphForSqlVersion: (Long, Int) => Option[ToolsPlanGraph]): Option[Double] = {
+    val candidateStages = dataSources.iterator
       .filter(_.fromFinalPlan)
       .flatMap { dataSource =>
         planGraphForSqlVersion(dataSource.sqlID, dataSource.version).iterator.flatMap { graph =>
@@ -58,13 +59,7 @@ private[tool] object FileScanInputMetrics {
           }.map(_.toLong)
         }
       }.toSet
-  }
 
-  def maxInputBytes(
-      dataSources: Seq[DataSourceProfileResult],
-      stageMetrics: Seq[StageAggTaskMetricsProfileResult],
-      planGraphForSqlVersion: (Long, Int) => Option[ToolsPlanGraph]): Option[Double] = {
-    val candidateStages = candidateStageIds(dataSources, planGraphForSqlVersion)
     stageMetrics.iterator
       .filter(metric => candidateStages.contains(metric.id))
       .map(_.inputBytesReadMax)
