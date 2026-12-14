@@ -96,6 +96,7 @@ trait AppInfoReadMetrics {
 trait AppInfoGpuOomCheck {
   def scanStagesWithGpuOom: Set[Long] = Set.empty
   def gpuShuffleStagesWithContainerOom: Set[Long] = Set.empty
+  def hasExecutorExit137: Boolean = false
 }
 
 trait AppInfoColumnarExchangeMetrics {
@@ -270,6 +271,16 @@ class SingleAppSummaryInfoProvider(
       app.failedStages, app.failedTasks)
   }
 
+  override def hasExecutorExit137: Boolean = {
+    app.appInfo.exists(_.pluginEnabled) &&
+      (app.removedExecutors.exists(e =>
+        SingleAppSummaryInfoProvider.isExit137(e.reason)) ||
+        app.failedTasks.exists(t => Option(t.endReason).exists { reason =>
+          reason.contains(classOf[ExecutorLostFailure].getSimpleName) &&
+            SingleAppSummaryInfoProvider.isExit137(reason)
+        }))
+  }
+
   override def getMaxColumnarExchangeDataSizeBytes: Option[Long] = {
     SingleAppSummaryInfoProvider.computeMaxColumnarExchangeDataSizeBytes(app.sqlMetrics)
   }
@@ -285,6 +296,13 @@ class SingleAppSummaryInfoProvider(
 }
 
 object SingleAppSummaryInfoProvider {
+  private val exit137Pattern =
+    raw"(?i)\bexit\s+(?:code|status)\s*[:=]?\s*${UnixExitCode.FORCE_KILLED}\b".r
+
+  private def isExit137(reason: String): Boolean = {
+    Option(reason).exists(exit137Pattern.findFirstIn(_).isDefined)
+  }
+
   /**
    * Computes the set of scan stage IDs that had GPU OOM failures.
    */

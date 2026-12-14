@@ -1234,7 +1234,7 @@ abstract class AutoTuner(
     }
   }
 
-  private case class RapidsHostLimit(sizeMB: Long, derivedFromOverheadMB: Option[Long] = None)
+  private case class RapidsHostLimit(sizeMB: Long, recommend: Boolean = false)
 
   private def memorySizeMB(value: String, unit: ByteUnit = ByteUnit.BYTE): Option[Long] = {
     Try(StringUtils.convertToMB(value, Some(unit))).toOption.filter(_ >= 0)
@@ -1771,8 +1771,10 @@ abstract class AutoTuner(
 
     getPropertyValue(RapidsHostLimitSize) match {
       case Some(size) if enabled.isDefined =>
-        memorySizeMB(size).filter(limit => limit > 0 && limit <= availableHostMB)
-          .map(RapidsHostLimit(_))
+        memorySizeMB(size).filter(_ > 0).flatMap { limit =>
+          reduceRapidsHostLimitAfterExecutorExit(limit, memory, availableHostMB, executorCores)
+            .orElse(Some(RapidsHostLimit(limit)).filter(_ => limit <= availableHostMB))
+        }
       case Some(_) => None
       case None if ignoreRecommendation(RapidsHostLimitSize) ||
           platform.isPropertyPreserved(RapidsHostLimitSize) ||
@@ -1803,9 +1805,45 @@ abstract class AutoTuner(
           reserveMB = math.max(4096L, math.min(8192L, (overheadMB * 15 + 99) / 100))
           limitMB = overheadMB - reserveMB
           if limitMB > memory.pinnedMem.getOrElse(0L) + taskOverheadMB.toDouble * executorCores
-        } yield RapidsHostLimit(limitMB, Some(overheadMB))
+        } yield RapidsHostLimit(limitMB, recommend = true)
     }
   }
+
+  private def reduceRapidsHostLimitAfterExecutorExit(
+      limitMB: Long,
+      memory: MemorySettings,
+      availableHostMB: Long,
+      executorCores: Int): Option[RapidsHostLimit] = {
+    import AutoTuner.{RapidsHostLimitEnabled, RapidsHostLimitSize}
+
+    if (!hasExecutorExit137 || ignoreRecommendation(RapidsHostLimitSize) ||
+        platform.isPropertyPreserved(RapidsHostLimitSize) ||
+        !getPropertyValueFromSource(RapidsHostLimitEnabled)
+          .exists(_.trim.equalsIgnoreCase("true"))) {
+      return None
+    }
+
+    val taskOverhead = memorySizeMB(
+      getPropertyValue("spark.rapids.memory.host.taskOverhead.size").getOrElse("15m"))
+    val reduced = taskOverhead.flatMap { taskOverheadMB =>
+      val minimumMB = memory.pinnedMem.getOrElse(0L) + taskOverheadMB * executorCores + 1L
+      val reducedMB = math.max(minimumMB, math.min(availableHostMB, (limitMB * 0.8).toLong))
+      Some(reducedMB).filter(mb => mb < limitMB && mb <= availableHostMB)
+    }
+    reduced match {
+      case Some(reducedMB) =>
+        appendComment(RapidsHostLimitSize,
+          s"is reduced from ${limitMB}m to ${reducedMB}m after an executor exited with code 137.")
+        Some(RapidsHostLimit(reducedMB, recommend = true))
+      case None =>
+        appendComment(RapidsHostLimitSize,
+          "could not be reduced after an executor exited with code 137 while keeping room " +
+            "for the pinned pool and per-task host overhead.")
+        None
+    }
+  }
+
+  protected def hasExecutorExit137: Boolean = false
 
   private def targetShuffleManagerSupportsSkipMerge: Boolean = {
     val key = "spark.shuffle.manager"
@@ -2400,7 +2438,7 @@ abstract class AutoTuner(
               // Enable off-heap memory if we're recommending a size
               appendRecommendation("spark.memory.offHeap.enabled", "true")
             }
-            recomMemorySettings.rapidsHostLimit.filter(_.derivedFromOverheadMB.isDefined)
+            recomMemorySettings.rapidsHostLimit.filter(_.recommend)
               .foreach { limit =>
                 appendRecommendation(AutoTuner.RapidsHostLimitEnabled, "true")
                 appendRecommendationForMemoryMB(AutoTuner.RapidsHostLimitSize, s"${limit.sizeMB}")
@@ -3670,6 +3708,8 @@ class ProfilingAutoTuner(
     appInfoProvider.scanStagesWithGpuOom.nonEmpty ||
       appInfoProvider.gpuShuffleStagesWithContainerOom.nonEmpty
   }
+
+  override protected def hasExecutorExit137: Boolean = appInfoProvider.hasExecutorExit137
 
   /**
    * Overrides the calculation for 'spark.sql.shuffle.partitions'.

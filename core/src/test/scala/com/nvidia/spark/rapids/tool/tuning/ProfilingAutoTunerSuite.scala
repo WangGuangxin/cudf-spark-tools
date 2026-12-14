@@ -165,6 +165,35 @@ abstract class ProfilingAutoTunerSuiteBase extends BaseAutoTunerSuite {
  */
 class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
 
+  test("Profiling reduces an enabled host off-heap limit after executor exit 137") {
+    val enabledKey = "spark.rapids.memory.host.offHeapLimit.enabled"
+    val sizeKey = "spark.rapids.memory.host.offHeapLimit.size"
+    def recommend(exit137: Boolean, enabled: Boolean, enforceSize: Boolean = false,
+        sourceSize: String = "20g", pinned: String = "8g"): Option[String] = {
+      val source = mutable.LinkedHashMap(
+        "spark.executor.cores" -> "16", "spark.executor.instances" -> "2",
+        "spark.executor.memory" -> "32g", "spark.executor.resource.gpu.amount" -> "1",
+        "spark.plugins" -> "com.nvidia.spark.SQLPlugin",
+        enabledKey -> enabled.toString, sizeKey -> sourceSize)
+      val overrides = Map("spark.rapids.memory.pinnedPool.size" -> pinned) ++
+        (if (enforceSize) Map(sizeKey -> sourceSize) else Map.empty[String, String])
+      val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(16),
+        memoryGB = Some(64L), gpuCount = Some(1), gpuDevice = Some("l4"),
+        enforcedSparkProperties = overrides)
+      val platform = PlatformFactory.createInstance(PlatformNames.ONPREM, Some(target))
+      configureEventLogClusterInfoForTest(platform, 16, 2, sparkProperties = source.toMap)
+      val info = getMockInfoProvider(0, Seq(0), Seq(0.0), source, Some(testSparkVersion))
+      info.executorExit137 = exit137
+      val tuner = buildAutoTunerForTests(info, platform, Some(Yarn))
+      tuner.getRecommendedProperties()._1.find(_.name == sizeKey).map(_.getTuneValue())
+    }
+    assert(recommend(exit137 = true, enabled = true).contains("16g"))
+    assert(recommend(exit137 = false, enabled = true).isEmpty)
+    assert(recommend(exit137 = true, enabled = false).isEmpty)
+    assert(!recommend(exit137 = true, enabled = true, enforceSize = true).contains("16g"))
+    assert(recommend(exit137 = true, enabled = true, sourceSize = "8g").isEmpty)
+  }
+
   test("verify 3.2.0+ auto conf setting") {
     val sparkProps = Map(
       "spark.rapids.sql.enabled" -> "true",
