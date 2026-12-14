@@ -1800,7 +1800,7 @@ abstract class AutoTuner(
         for {
           overheadMB <- overhead if overheadMB > 0 && overheadMB <= availableHostMB
           taskOverheadMB <- taskOverhead
-          reserveMB = math.min(8192L, (overheadMB * 15 + 99) / 100)
+          reserveMB = math.max(4096L, math.min(8192L, (overheadMB * 15 + 99) / 100))
           limitMB = overheadMB - reserveMB
           if limitMB > memory.pinnedMem.getOrElse(0L) + taskOverheadMB.toDouble * executorCores
         } yield RapidsHostLimit(limitMB, Some(overheadMB))

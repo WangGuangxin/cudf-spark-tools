@@ -333,7 +333,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -597,7 +597,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.kryoserializer.buffer.max=512m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -675,7 +675,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.kryoserializer.buffer.max=512m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1252,7 +1252,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=16g
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=13926m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=12g
           |--conf spark.rapids.memory.pinnedPool.size=6554m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1507,7 +1507,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1612,7 +1612,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1720,7 +1720,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1825,7 +1825,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=16711m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1950,7 +1950,7 @@ class ProfilingAutoTunerSuiteV2 extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=16g
           |--conf spark.locality.wait=0
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=13926m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=12g
           |--conf spark.rapids.memory.pinnedPool.size=6554m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
