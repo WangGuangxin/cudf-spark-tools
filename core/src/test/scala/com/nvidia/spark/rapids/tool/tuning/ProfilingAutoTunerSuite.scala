@@ -165,17 +165,21 @@ abstract class ProfilingAutoTunerSuiteBase extends BaseAutoTunerSuite {
  */
 class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
 
-  test("Profiling reduces an enabled host off-heap limit after executor exit 137") {
+  test("Profiling reduces the host off-heap limit and fills glibc settings after exit 137") {
+    val arena = "spark.executorEnv.MALLOC_ARENA_MAX"
+    val allocator = Map(arena -> "4", "spark.executorEnv.MALLOC_MMAP_THRESHOLD_" -> "131072",
+      "spark.executorEnv.MALLOC_TRIM_THRESHOLD_" -> "131072")
     val enabledKey = "spark.rapids.memory.host.offHeapLimit.enabled"
     val sizeKey = "spark.rapids.memory.host.offHeapLimit.size"
     def recommend(exit137: Boolean, enabled: Boolean, enforceSize: Boolean = false,
-        sourceSize: String = "20g", pinned: String = "8g"): Option[String] = {
+        sourceSize: String = "20g", sourceArena: Option[String] = None): Map[String, String] = {
       val source = mutable.LinkedHashMap(
         "spark.executor.cores" -> "16", "spark.executor.instances" -> "2",
         "spark.executor.memory" -> "32g", "spark.executor.resource.gpu.amount" -> "1",
         "spark.plugins" -> "com.nvidia.spark.SQLPlugin",
         enabledKey -> enabled.toString, sizeKey -> sourceSize)
-      val overrides = Map("spark.rapids.memory.pinnedPool.size" -> pinned) ++
+      sourceArena.foreach(source.put(arena, _))
+      val overrides = Map("spark.rapids.memory.pinnedPool.size" -> "8g") ++
         (if (enforceSize) Map(sizeKey -> sourceSize) else Map.empty[String, String])
       val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(16),
         memoryGB = Some(64L), gpuCount = Some(1), gpuDevice = Some("l4"),
@@ -185,12 +189,16 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
       val info = getMockInfoProvider(0, Seq(0), Seq(0.0), source, Some(testSparkVersion))
       info.executorExit137 = exit137
       val tuner = buildAutoTunerForTests(info, platform, Some(Yarn))
-      tuner.getRecommendedProperties()._1.find(_.name == sizeKey).map(_.getTuneValue())
+      tuner.getRecommendedProperties()._1.map(p => p.name -> p.getTuneValue()).toMap
+        .filter { case (key, _) => key == sizeKey || allocator.contains(key) }
     }
-    assert(recommend(exit137 = true, enabled = true).contains("16g"))
+    assert(recommend(exit137 = true, enabled = true) == (allocator + (sizeKey -> "16g")))
+    assert(recommend(exit137 = true, enabled = true, sourceArena = Some("8")) ==
+      (allocator - arena + (sizeKey -> "16g")))
     assert(recommend(exit137 = false, enabled = true).isEmpty)
     assert(recommend(exit137 = true, enabled = false).isEmpty)
-    assert(!recommend(exit137 = true, enabled = true, enforceSize = true).contains("16g"))
+    val enforced = recommend(exit137 = true, enabled = true, enforceSize = true)
+    assert(enforced.keySet.subsetOf(Set(sizeKey)) && enforced.get(sizeKey).forall(_ == "20g"))
     assert(recommend(exit137 = true, enabled = true, sourceSize = "8g").isEmpty)
   }
 

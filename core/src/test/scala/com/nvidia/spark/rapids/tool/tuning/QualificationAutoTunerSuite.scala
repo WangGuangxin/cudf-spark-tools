@@ -140,6 +140,15 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     recommended(connections) shouldBe "4"
     comments should include("CPU shuffle stage 1032")
 
+    val arena = "spark.executorEnv.MALLOC_ARENA_MAX"
+    val mmap = "spark.executorEnv.MALLOC_MMAP_THRESHOLD_"
+    val trim = "spark.executorEnv.MALLOC_TRIM_THRESHOLD_"
+    val allocatorKeys = Set(arena, mmap, trim)
+    recommended.keySet.intersect(allocatorKeys) shouldBe empty
+    val explicitAllocator = qualify(None, Map(arena -> "8"))._1
+    explicitAllocator.filter { case (key, _) => allocatorKeys.contains(key) } shouldBe
+      Map(arena -> "8")
+
     qualify(None)._1(skipMerge) shouldBe "true"
     qualify(Some(74L), Map(skipMerge -> "false"))._1(skipMerge) shouldBe "false"
     qualify(Some(74L), sourceSkipMerge = Some("false"))._1(skipMerge) shouldBe "false"

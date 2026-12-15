@@ -1834,6 +1834,11 @@ abstract class AutoTuner(
       case Some(reducedMB) =>
         appendComment(RapidsHostLimitSize,
           s"is reduced from ${limitMB}m to ${reducedMB}m after an executor exited with code 137.")
+        AutoTuner.HostLimitAllocatorDefaults.foreach { case (key, value) =>
+          if (getPropertyValue(key).isEmpty && !platform.isPropertyPreserved(key)) {
+            appendRecommendation(key, value)
+          }
+        }
         Some(RapidsHostLimit(reducedMB, recommend = true))
       case None =>
         appendComment(RapidsHostLimitSize,
@@ -1967,15 +1972,18 @@ abstract class AutoTuner(
     }
   }
 
-  private def configuredRapidsHostLimitMB: Option[Long] = {
-    import AutoTuner.{RapidsHostLimitEnabled, RapidsHostLimitSize}
+  private def targetUsesRapidsHostLimit: Boolean = {
+    val key = AutoTuner.RapidsHostLimitEnabled
+    !skippedRecommendations.contains(key) &&
+      getPropertyValue(key).exists(_.trim.equalsIgnoreCase("true"))
+  }
 
-    if (skippedRecommendations.contains(RapidsHostLimitEnabled) ||
-        skippedRecommendations.contains(RapidsHostLimitSize) ||
-        !getPropertyValue(RapidsHostLimitEnabled).exists(_.trim.equalsIgnoreCase("true"))) {
-      None
+  private def configuredRapidsHostLimitMB: Option[Long] = {
+    val key = AutoTuner.RapidsHostLimitSize
+    if (targetUsesRapidsHostLimit && !skippedRecommendations.contains(key)) {
+      getPropertyValue(key).flatMap(memorySizeMB(_)).filter(_ > 0)
     } else {
-      getPropertyValue(RapidsHostLimitSize).flatMap(memorySizeMB(_)).filter(_ > 0)
+      None
     }
   }
 
@@ -3606,6 +3614,10 @@ object AutoTuner {
   private val RapidsHostLimitEnabled = "spark.rapids.memory.host.offHeapLimit.enabled"
   private val RapidsHostLimitSize = "spark.rapids.memory.host.offHeapLimit.size"
   private val RapidsSkipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
+  private val HostLimitAllocatorDefaults = Seq(
+    "spark.executorEnv.MALLOC_ARENA_MAX" -> "4",
+    "spark.executorEnv.MALLOC_MMAP_THRESHOLD_" -> "131072",
+    "spark.executorEnv.MALLOC_TRIM_THRESHOLD_" -> "131072")
   private val RapidsPinnedPoolSize = "spark.rapids.memory.pinnedPool.size"
   // CPU-only local shuffle managers (default Spark sort and Gluten/Velox columnar) that
   // Qualification replaces with RapidsShuffleManager on GPU targets unless preserved/enforced.

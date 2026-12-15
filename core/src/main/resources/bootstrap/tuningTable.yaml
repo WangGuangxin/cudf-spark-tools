@@ -225,6 +225,33 @@ tuningDefinitions:
     confType:
       name: byte
       defaultUnit: MiB
+  - label: spark.executorEnv.MALLOC_ARENA_MAX
+    description: Maximum number of glibc allocation arenas per executor process.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
+  - label: spark.executorEnv.MALLOC_MMAP_THRESHOLD_
+    description: Fixed glibc threshold in bytes for allocating large blocks with mmap.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
+  - label: spark.executorEnv.MALLOC_TRIM_THRESHOLD_
+    description: Fixed glibc threshold in bytes for returning free space at the top of an arena.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
   - label: spark.kryo.registrator
     description: >-
       Fraction of executor memory to be allocated as additional non-heap memory per executor process.
