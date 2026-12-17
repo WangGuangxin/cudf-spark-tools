@@ -371,13 +371,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         FSUtils.readFileContentAsUTF8(Paths.get(tuningReportPath, s"$appId.conf").toString)
 
       assertExpectedLinesExist(Seq(
-        "--conf spark.executor.memory=32g",
-        "--conf spark.rapids.memory.pinnedPool.size=8g",
+        "--conf spark.executor.memory=64g",
+        "--conf spark.rapids.memory.pinnedPool.size=6553m",
         s"- ${photonOffHeapExcludedComment(16191)}"
       ), tuningResults)
       assertExpectedLinesExist(Seq(
-        "--conf spark.executor.memory=32g",
-        "--conf spark.rapids.memory.pinnedPool.size=8g"
+        "--conf spark.executor.memory=64g",
+        "--conf spark.rapids.memory.pinnedPool.size=6553m"
       ), combinedConf)
       assert(!combinedConf.contains("spark.memory.offHeap"))
     }
@@ -453,7 +453,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val (output, combined) = runWithPhotonDefaultMemory(ToolTestUtils.buildTargetClusterInfo(
       enforcedSparkProperties = Map("spark.memory.offHeap.enabled" -> "false"),
       excludeSparkProperties = List("spark.memory.offHeap.size")))
-    output should include("--conf spark.executor.memory=8g")
+    output should include("--conf spark.executor.memory=16g")
     combined.get("spark.memory.offHeap.enabled") shouldBe Some("false")
     combined.get("spark.memory.offHeap.size") shouldBe None
   }
@@ -473,7 +473,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           excludeSparkProperties = List(excludedKey))
       }
       val (output, combined) = runWithPhotonDefaultMemory(targetCluster)
-      output should include("--conf spark.executor.memory=8g")
+      output should include("--conf spark.executor.memory=16g")
       output should include(offHeapDroppedComment(keptKey))
       combined.keySet.intersect(AutoTuner.OFF_HEAP_PROPERTIES.toSet) shouldBe empty
     }
@@ -537,7 +537,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       val output = Profiler.getAutoTunerResultsAsString(properties, comments)
       val combinedKeys = autoTuner.combineSparkProperties(properties).map(_.property)
 
-      assert(output.contains("--conf spark.executor.memory=8g") == offHeapDropped)
+      assert(output.contains("--conf spark.executor.memory=16g") == offHeapDropped)
       assert(output.contains(photonOffHeapExcludedComment(35262)) == expectComment)
       Seq("spark.memory.offHeap.enabled", "spark.memory.offHeap.size").foreach { key =>
         assert(combinedKeys.contains(key) == !offHeapDropped, key)
@@ -598,13 +598,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         s"- ${notEnoughMemCommentForKey("spark.executor.memory")}",
         s"- ${notEnoughMemCommentForKey("spark.executor.memoryOverhead")}",
         s"- ${notEnoughMemCommentForKey("spark.rapids.memory.pinnedPool.size")}",
-        s"- ${notEnoughMemComment(13107, includeOffHeapAdvice = false)}"
+        s"- ${notEnoughMemComment(22118, includeOffHeapAdvice = false)}"
       )),
     ("sufficient memory available for executors",
       "44g",
       Seq(
-        "--conf spark.executor.memory=8g",
-        "--conf spark.executor.memoryOverhead=38g",
+        "--conf spark.executor.memory=16g",
+        "--conf spark.executor.memoryOverhead=30g",
         "--conf spark.rapids.memory.pinnedPool.size=8g"
       ))
   )
@@ -728,14 +728,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
             |--conf spark.dataproc.enhanced.optimizer.enabled=true
             |--conf spark.executor.cores=8
             |--conf spark.executor.instances=4
-            |--conf spark.executor.memory=8g
-            |--conf spark.executor.memoryOverhead=18022m
+            |--conf spark.executor.memory=16g
+            |--conf spark.executor.memoryOverhead=9830m
             |--conf spark.executor.resource.gpu.amount=1
             |--conf spark.locality.wait=0
             |--conf spark.plugins=com.nvidia.spark.SQLPlugin
             |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-            |--conf spark.rapids.memory.host.offHeapLimit.size=13926m
-            |--conf spark.rapids.memory.pinnedPool.size=8g
+            |--conf spark.rapids.memory.host.offHeapLimit.size=5734m
+            |--conf spark.rapids.memory.pinnedPool.size=4g
             |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
             |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
             |--conf spark.rapids.sql.batchSizeBytes=3g
@@ -988,14 +988,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=8g
-          |--conf spark.executor.memoryOverhead=117964m
+          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memoryOverhead=109772m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.executor.resource.gpu.discoveryScript=/opt/sparkPlugin/gpuDiscoveryScript.sh
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=109772m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=101580m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
@@ -1341,12 +1341,12 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=8g
+          |--conf spark.executor.memory=16g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=104g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=96g
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
@@ -1421,13 +1421,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=8g
+          |--conf spark.executor.memory=16g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=20g
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=12g
+          |--conf spark.rapids.memory.pinnedPool.size=7373m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -1509,13 +1509,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=8g
+          |--conf spark.executor.memory=16g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.existing.plugin1,com.existing.plugin2
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=20g
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=12g
+          |--conf spark.rapids.memory.pinnedPool.size=7373m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -1864,12 +1864,12 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=16g
+          |--conf spark.executor.memory=32g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=41779m
+          |--conf spark.rapids.memory.host.offHeapLimit.size=27852m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=24
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=24
@@ -2095,13 +2095,13 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
     val expectedResults =
       s"""|
           |Spark Properties:
-          |--conf spark.executor.memory=8g
+          |--conf spark.executor.memory=16g
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.existing.plugin1,com.existing.plugin2
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=20g
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=12g
+          |--conf spark.rapids.memory.pinnedPool.size=7373m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -2195,13 +2195,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=10
-          |--conf spark.executor.memoryOverhead=29491m
+          |--conf spark.executor.memory=32g
+          |--conf spark.executor.memoryOverhead=13107m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=9011m
+          |--conf spark.rapids.memory.pinnedPool.size=4915m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -2320,7 +2321,7 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         |- ${notEnoughMemCommentForKey("spark.rapids.memory.pinnedPool.size")}
         |- ${classPathComments("rapids.jars.missing")}
         |- ${classPathComments("rapids.shuffle.jars")}
-        |- ${notEnoughMemComment(13107, includeOffHeapAdvice = false)}
+        |- ${notEnoughMemComment(22118, includeOffHeapAdvice = false)}
         |- $additionalSparkPluginsComment
         |""".stripMargin
     // scalastyle:on line.size.limit
@@ -2377,13 +2378,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=10
-          |--conf spark.executor.memoryOverhead=29491m
+          |--conf spark.executor.memory=32g
+          |--conf spark.executor.memoryOverhead=13107m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=9011m
+          |--conf spark.rapids.memory.pinnedPool.size=4915m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -2479,13 +2481,14 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
           |--conf spark.executor.cores=16
           |--conf spark.executor.extraJavaOptions=-XX:-UseTransparentHugePages
           |--conf spark.executor.instances=14
-          |--conf spark.executor.memoryOverhead=29491m
+          |--conf spark.executor.memory=32g
+          |--conf spark.executor.memoryOverhead=13107m
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
           |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-          |--conf spark.rapids.memory.host.offHeapLimit.size=25067m
-          |--conf spark.rapids.memory.pinnedPool.size=8g
+          |--conf spark.rapids.memory.host.offHeapLimit.size=9011m
+          |--conf spark.rapids.memory.pinnedPool.size=4915m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
           |--conf spark.rapids.shuffle.multithreaded.skipMerge=true
@@ -2783,11 +2786,12 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
          |--conf spark.dynamicAllocation.minExecutors=1
          |--conf spark.executor.cores=16
          |--conf spark.executor.instances=2
+         |--conf spark.executor.memory=32g
          |--conf spark.executor.resource.gpu.amount=1
          |--conf spark.locality.wait=0
          |--conf spark.plugins=com.nvidia.spark.SQLPlugin
          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
-         |--conf spark.rapids.memory.host.offHeapLimit.size=41779m
+         |--conf spark.rapids.memory.host.offHeapLimit.size=27852m
          |--conf spark.rapids.memory.pinnedPool.size=8g
          |--conf spark.rapids.shuffle.multiThreaded.reader.threads=24
          |--conf spark.rapids.shuffle.multiThreaded.writer.threads=24
@@ -2880,8 +2884,8 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
       userProvidedTuningConfigs = Some(tuningConfigs))
     val (properties, comments) =
       autoTuner.getRecommendedProperties()
-    // The new 16 GiB heap matches the source value, so it is not emitted as a change.
-    properties.find(_.name == "spark.executor.memory") shouldBe None
+    properties.find(_.name == "spark.executor.memory").map(_.getTuneValue()) shouldBe
+      Some("32g")
     // After enforcement: initial capped from 9 to 4,
     // max=floor(9*0.5)=4, min=max(1,floor(4*0.5))=2
     assertDynamicAllocationRecommendations(properties, comments,
