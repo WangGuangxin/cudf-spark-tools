@@ -95,6 +95,20 @@ class WorkerInfo (
   }
 }
 
+/** Named OnPrem alternative. The id is opaque to the tuner and used as a report directory. */
+class CandidateWorker extends WorkerInfo {
+  @BeanProperty var id: String = ""
+  @BeanProperty var enforced: util.LinkedHashMap[String, String] =
+    new util.LinkedHashMap[String, String]()
+
+  def validateCandidate(): Unit = {
+    super.validate()
+    require(id != null && id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"),
+      "Invalid candidate worker id")
+    require(cpuCores > 0 && memoryGB > 0 && !isCspInfo, "Expected an OnPrem candidate worker")
+  }
+}
+
 /**
  * Class to hold the driver instance information for the target cluster.
  */
@@ -252,12 +266,34 @@ class SparkProperties(
 class TargetClusterProps (
   @BeanProperty var driverInfo: DriverInfo,
   @BeanProperty var workerInfo: WorkerInfo,
-  @BeanProperty var sparkProperties: SparkProperties) extends ValidatableProperties {
+  @BeanProperty var sparkProperties: SparkProperties,
+  @BeanProperty var candidateWorkers: util.List[CandidateWorker]) extends ValidatableProperties {
+
+  def this(driverInfo: DriverInfo, workerInfo: WorkerInfo, sparkProperties: SparkProperties) =
+    this(driverInfo, workerInfo, sparkProperties, new util.ArrayList[CandidateWorker]())
 
   def this() = this(new DriverInfo(), new WorkerInfo(), new SparkProperties())
 
+  def candidateTargets: Seq[(String, TargetClusterProps)] = {
+    candidateWorkers.asScala.toSeq.map { worker =>
+      val enforced = new util.LinkedHashMap[String, String](sparkProperties.enforced)
+      enforced.putAll(worker.enforced)
+      val props = new SparkProperties(enforced, sparkProperties.preserve,
+        sparkProperties.exclude, sparkProperties.tuningDefinitions)
+      val target = new TargetClusterProps(driverInfo, worker, props)
+      target.validate()
+      worker.id -> target
+    }
+  }
+
   override def validate(): Unit = {
     workerInfo.validate()
+    if (!candidateWorkers.isEmpty) {
+      require(workerInfo.isOnpremInfo, "Candidate workers require an OnPrem default worker")
+      candidateWorkers.asScala.foreach(_.validateCandidate())
+      require(candidateWorkers.asScala.map(_.id).distinct.size == candidateWorkers.size(),
+        "Duplicate candidate worker id")
+    }
     sparkProperties.validate()
     if (workerInfo.isOnpremInfo && !driverInfo.isEmpty) {
       throw new IllegalArgumentException(

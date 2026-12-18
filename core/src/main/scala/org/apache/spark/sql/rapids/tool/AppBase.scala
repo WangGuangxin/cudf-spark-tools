@@ -22,7 +22,7 @@ import java.util.zip.GZIPInputStream
 import scala.collection.{immutable, mutable}
 import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet, LinkedHashSet, Map}
 
-import com.nvidia.spark.rapids.SparkRapidsBuildInfoEvent
+import com.nvidia.spark.rapids.{ShuffleDiskSavingsSummary, SparkRapidsBuildInfoEvent, SparkRapidsShuffleDiskSavingsEvent}
 import com.nvidia.spark.rapids.tool.{DatabricksEventLog, DatabricksRollingEventLogFilesFileReader, EventLogInfo, Identifiable, Platform}
 import com.nvidia.spark.rapids.tool.planparser.{BatchScanExecParser, ReadParser}
 import com.nvidia.spark.rapids.tool.planparser.hive.HiveParseHelper
@@ -139,6 +139,12 @@ abstract class AppBase(
 
   var sparkRapidsBuildInfo: SparkRapidsBuildInfoEvent = SparkRapidsBuildInfoEvent(immutable.Map(),
     immutable.Map(), immutable.Map(), immutable.Map())
+
+  val shuffleDiskSavingsEvents: ArrayBuffer[SparkRapidsShuffleDiskSavingsEvent] =
+    ArrayBuffer.empty[SparkRapidsShuffleDiskSavingsEvent]
+
+  def getShuffleDiskSavingsSummary: Option[ShuffleDiskSavingsSummary] =
+    ShuffleDiskSavingsSummary.fromEvents(shuffleDiskSavingsEvents.toSeq)
 
   // Spark Connect metadata (Spark 3.5+). Empty for non-Connect event logs.
   val connectSessions: HashMap[String, ConnectSessionInfo] = HashMap.empty

@@ -165,6 +165,43 @@ abstract class ProfilingAutoTunerSuiteBase extends BaseAutoTunerSuite {
  */
 class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
 
+  test("Profiling reduces the host off-heap limit and fills glibc settings after exit 137") {
+    val arena = "spark.executorEnv.MALLOC_ARENA_MAX"
+    val allocator = Map(arena -> "4", "spark.executorEnv.MALLOC_MMAP_THRESHOLD_" -> "131072",
+      "spark.executorEnv.MALLOC_TRIM_THRESHOLD_" -> "131072")
+    val enabledKey = "spark.rapids.memory.host.offHeapLimit.enabled"
+    val sizeKey = "spark.rapids.memory.host.offHeapLimit.size"
+    def recommend(exit137: Boolean, enabled: Boolean, enforceSize: Boolean = false,
+        sourceSize: String = "20g", sourceArena: Option[String] = None): Map[String, String] = {
+      val source = mutable.LinkedHashMap(
+        "spark.executor.cores" -> "16", "spark.executor.instances" -> "2",
+        "spark.executor.memory" -> "32g", "spark.executor.resource.gpu.amount" -> "1",
+        "spark.plugins" -> "com.nvidia.spark.SQLPlugin",
+        enabledKey -> enabled.toString, sizeKey -> sourceSize)
+      sourceArena.foreach(source.put(arena, _))
+      val overrides = Map("spark.rapids.memory.pinnedPool.size" -> "8g") ++
+        (if (enforceSize) Map(sizeKey -> sourceSize) else Map.empty[String, String])
+      val target = ToolTestUtils.buildTargetClusterInfo(cpuCores = Some(16),
+        memoryGB = Some(64L), gpuCount = Some(1), gpuDevice = Some("l4"),
+        enforcedSparkProperties = overrides)
+      val platform = PlatformFactory.createInstance(PlatformNames.ONPREM, Some(target))
+      configureEventLogClusterInfoForTest(platform, 16, 2, sparkProperties = source.toMap)
+      val info = getMockInfoProvider(0, Seq(0), Seq(0.0), source, Some(testSparkVersion))
+      info.executorExit137 = exit137
+      val tuner = buildAutoTunerForTests(info, platform, Some(Yarn))
+      tuner.getRecommendedProperties()._1.map(p => p.name -> p.getTuneValue()).toMap
+        .filter { case (key, _) => key == sizeKey || allocator.contains(key) }
+    }
+    assert(recommend(exit137 = true, enabled = true) == (allocator + (sizeKey -> "16g")))
+    assert(recommend(exit137 = true, enabled = true, sourceArena = Some("8")) ==
+      (allocator - arena + (sizeKey -> "16g")))
+    assert(recommend(exit137 = false, enabled = true).isEmpty)
+    assert(recommend(exit137 = true, enabled = false).isEmpty)
+    val enforced = recommend(exit137 = true, enabled = true, enforceSize = true)
+    assert(enforced.keySet.subsetOf(Set(sizeKey)) && enforced.get(sizeKey).forall(_ == "20g"))
+    assert(recommend(exit137 = true, enabled = true, sourceSize = "8g").isEmpty)
+  }
+
   test("verify 3.2.0+ auto conf setting") {
     val sparkProps = Map(
       "spark.rapids.sql.enabled" -> "true",
@@ -197,6 +234,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -220,6 +259,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.cores' was not set.
           |- 'spark.executor.instances' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -616,6 +657,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -640,6 +683,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.instances' was not set.
           |- 'spark.executor.memory' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -680,6 +725,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -704,6 +751,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.instances' was not set.
           |- 'spark.executor.memory' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -783,6 +832,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -803,6 +854,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -875,6 +928,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -895,6 +950,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -955,6 +1012,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -978,6 +1037,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -1045,6 +1106,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.WrongPlugin0,com.nvidia.spark.WrongPlugin1,com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1068,6 +1131,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.plugins' should include the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -1133,6 +1198,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1154,6 +1221,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -1223,6 +1292,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1242,6 +1313,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
@@ -1309,6 +1382,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1328,6 +1403,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
@@ -1393,6 +1470,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1412,6 +1491,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
@@ -1473,6 +1554,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1492,6 +1575,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
@@ -1639,6 +1724,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
           |--conf spark.rapids.filecache.enabled=false
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1659,6 +1746,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.rapids.filecache.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
@@ -1723,6 +1812,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -1742,6 +1833,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
           |- 'spark.sql.adaptive.advisoryPartitionSizeInBytes' was not set.
@@ -1929,6 +2022,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.resource.gpu.amount=1
           |--conf spark.locality.wait=0
           |--conf spark.plugins=com.nvidia.spark.SQLPlugin
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=26212m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=20
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=20
@@ -1949,6 +2044,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.resource.gpu.amount' should be set to allow Spark to schedule GPU resources.
           |- 'spark.plugins' should be set to the class name required for the cuDF plugin.
           |  Refer to: https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2086,6 +2183,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2104,6 +2203,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.execution.enabled' was not set.
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -2416,6 +2517,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2436,6 +2539,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
@@ -2502,6 +2607,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2521,6 +2628,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.sql.batchSizeBytes' was not set.
           |- 'spark.rapids.sql.enabled' was not set.
           |- 'spark.rapids.sql.format.parquet.multithreaded.combine.waitTime' was not set.
@@ -2567,6 +2676,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.kryo.registrator=com.nvidia.spark.rapids.GpuKryoRegistrator
           |--conf spark.kryoserializer.buffer.max=512m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2591,6 +2702,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.kryo.registrator' should include GpuKryoRegistrator when using Kryo serialization.
           |- 'spark.kryoserializer.buffer.max' increasing the max buffer to prevent out-of-memory errors.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2640,6 +2753,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.kryo.registrator=org.apache.SomeRegistrator,org.apache.SomeOtherRegistrator,com.nvidia.spark.rapids.GpuKryoRegistrator
           |--conf spark.kryoserializer.buffer.max=512m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2664,6 +2779,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.kryo.registrator' GpuKryoRegistrator must be appended to the existing value when using Kryo serialization.
           |- 'spark.kryoserializer.buffer.max' increasing the max buffer to prevent out-of-memory errors.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2712,6 +2829,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.kryo.registrator=com.nvidia.spark.rapids.GpuKryoRegistrator
           |--conf spark.kryoserializer.buffer.max=512m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2736,6 +2855,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.executor.memoryOverhead' was not set.
           |- 'spark.kryo.registrator' GpuKryoRegistrator must be appended to the existing value when using Kryo serialization.
           |- 'spark.kryoserializer.buffer.max' increasing the max buffer to prevent out-of-memory errors.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2795,6 +2916,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=13107m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=9011m
           |--conf spark.rapids.memory.pinnedPool.size=4915m
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2815,6 +2938,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.driver.extraJavaOptions' was not set.
           |- 'spark.executor.extraJavaOptions' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2860,6 +2985,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2882,6 +3009,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -2926,6 +3055,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memory=32g
           |--conf spark.executor.memoryOverhead=19660m
           |--conf spark.locality.wait=0
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
           |--conf spark.rapids.memory.pinnedPool.size=8g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -2946,6 +3077,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
@@ -3008,6 +3141,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
             |--conf spark.executor.memory=32g
             |--conf spark.executor.memoryOverhead=19660m
             |--conf spark.locality.wait=0
+            |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+            |--conf spark.rapids.memory.host.offHeapLimit.size=15564m
             |--conf spark.rapids.memory.pinnedPool.size=8g
             |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
             |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -3028,6 +3163,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
             |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
             |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
             |- 'spark.executor.memoryOverhead' was not set.
+            |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+            |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
             |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.
             |- 'spark.rapids.sql.batchSizeBytes' was not set.
@@ -3456,6 +3593,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |--conf spark.executor.memoryOverhead=9420m
           |--conf spark.locality.wait=0
           |--conf spark.memory.offHeap.size=10240m
+          |--conf spark.rapids.memory.host.offHeapLimit.enabled=true
+          |--conf spark.rapids.memory.host.offHeapLimit.size=5324m
           |--conf spark.rapids.memory.pinnedPool.size=3g
           |--conf spark.rapids.shuffle.multiThreaded.reader.threads=28
           |--conf spark.rapids.shuffle.multiThreaded.writer.threads=28
@@ -3478,6 +3617,8 @@ class ProfilingAutoTunerSuite extends ProfilingAutoTunerSuiteBase {
           |- 'spark.dataproc.enhanced.optimizer.enabled' should be disabled. WARN: Turning this property on might case the GPU accelerated Dataproc cluster to hang.
           |- 'spark.dataproc.enhanced.optimizer.enabled' was not set.
           |- 'spark.executor.memoryOverhead' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.enabled' was not set.
+          |- 'spark.rapids.memory.host.offHeapLimit.size' was not set.
           |- 'spark.rapids.memory.pinnedPool.size' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.reader.threads' was not set.
           |- 'spark.rapids.shuffle.multiThreaded.writer.threads' was not set.

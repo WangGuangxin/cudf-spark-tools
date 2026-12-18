@@ -464,7 +464,9 @@ abstract class Platform(var gpuDevice: Option[GpuDevice],
    */
   def getShuffleManagerVersion(sparkVersion: String): Option[String] = {
     supportedShuffleManagerVersionMap.collectFirst {
-      case (supportedVersion, smVersion) if sparkVersion.contains(supportedVersion) => smVersion
+      case (supportedVersion, smVersion) if sparkVersion.startsWith(supportedVersion) &&
+          sparkVersion.drop(supportedVersion.length).headOption.forall(".-+".contains(_)) =>
+        smVersion
     }
   }
 

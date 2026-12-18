@@ -67,12 +67,13 @@ class QualificationAutoTuner(
     }
   }
 
-  /**
-   * Override to indicate that shuffle manager cannot be recommended
-   * in Qualification Tool.
-   */
+  /** Pair skipMerge with the shuffle manager for the Spark version in the CPU event log. */
   override def getShuffleManagerClassName: Either[String, String] = {
-    Left(shuffleManagerCommentForQualification)
+    if (!platform.isPlatformCSP && targetUsesSkipMergeShuffle) {
+      super.getShuffleManagerClassName
+    } else {
+      Left(shuffleManagerCommentForQualification)
+    }
   }
 }
 

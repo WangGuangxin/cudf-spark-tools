@@ -169,6 +169,10 @@ class FileScanInputMetricsSuite extends ProfilingAutoTunerSuiteBase {
     override def hasSqlCacheEvidence: Boolean = false
     override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = Seq.empty
     override def getClassPathEntries: Map[String, String] = Map.empty
+    // The synthetic scan has no ApplicationInfo from which to derive skipMerge evidence.
+    override def getLargestCpuShuffleReadPerExecutor(
+        targetExecutors: Int, executorTaskSlots: Int): Option[(Long, Double)] = None
+    override lazy val getSkipMergeShuffleEvidence = None
   }
 
   private class TestProfilingProvider(

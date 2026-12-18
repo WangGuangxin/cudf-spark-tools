@@ -57,13 +57,21 @@ class AppInfoProviderMockTest(val maxInput: Double,
     val hasSqlCache: Boolean = false,
     val shuffleStageInputAnalysis: ShuffleStageInputAnalysis =
       ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
-    val gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty)
+    val gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
+    val largestCpuShuffleReadStage: Option[(Long, Long)] = None,
+    val skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None,
+    override val hasInMemoryTableScan: Boolean = false,
+    override val hasFallbackForHeapSizing: Boolean = false)
     extends BaseProfilingAppSummaryInfoProvider {
   override def isAppInfoAvailable = true
   override def getMaxFileScanInput: Option[Double] =
     maxFileScanInputOverride.getOrElse(Some(maxInput))
   override def getMeanInput: Double = meanInput
   override def getMeanShuffleRead: Double = meanShuffleRead
+  override def getLargestCpuShuffleReadPerExecutor(
+      targetExecutors: Int, executorTaskSlots: Int): Option[(Long, Double)] = {
+    largestCpuShuffleReadStage.map { case (id, bytes) => (id, bytes.toDouble / targetExecutors) }
+  }
   override def getSpilledMetrics: Seq[Long] = spilledMetrics
   override def getJvmGCFractions: Seq[Double] = jvmGCFractions
   override def getAllProperties: Map[String, String] = propsFromLog.toMap
@@ -78,9 +86,13 @@ class AppInfoProviderMockTest(val maxInput: Double,
   override def getShuffleSkewStages: Set[Long] = shuffleSkewStages
   override def scanStagesWithGpuOom: Set[Long] = scanStagesWithGpuOomSet
   override def gpuShuffleStagesWithContainerOom: Set[Long] = gpuShuffleStagesWithContainerOomSet
+  var executorExit137: Boolean = false
+  override def hasExecutorExit137: Boolean = executorExit137
   override def getMaxColumnarExchangeDataSizeBytes: Option[Long] = maxColumnarExchangeDataSizeBytes
   override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = pySparkMemoryEvidence
   override def hasSqlCacheEvidence: Boolean = hasSqlCache
+  override def getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] =
+    skipMergeShuffleEvidence
   override def getShuffleStageInputAnalysis: ShuffleStageInputAnalysis = shuffleStageInputAnalysis
   override def getGpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = gpuStageAggMetrics
   var sourceSparkRuntime: Option[SparkRuntime.SparkRuntime] = None
@@ -158,14 +170,19 @@ abstract class BaseAutoTunerSuite extends AnyFunSuite with BeforeAndAfterEach
       hasSqlCache: Boolean = false,
       shuffleStageInputAnalysis: ShuffleStageInputAnalysis =
         ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
-      gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty
+      gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
+      largestCpuShuffleReadStage: Option[(Long, Long)] = None,
+      skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None,
+      hasInMemoryTableScan: Boolean = false,
+      hasFallbackForHeapSizing: Boolean = false
   ): AppInfoProviderMockTest = {
     new AppInfoProviderMockTest(maxInput, spilledMetrics, jvmGCFractions, propsFromLog,
       sparkVersion, rapidsJars, distinctLocationPct, redundantReadSize, meanInput, meanShuffleRead,
       shuffleStagesWithPosSpilling, shuffleSkewStages, scanStagesWithGpuOom,
       gpuShuffleStagesWithContainerOom, maxColumnarExchangeDataSizeBytes,
       maxFileScanInputOverride, pySparkMemoryEvidence, hasSqlCache, shuffleStageInputAnalysis,
-      gpuStageAggMetrics)
+      gpuStageAggMetrics, largestCpuShuffleReadStage, skipMergeShuffleEvidence,
+      hasInMemoryTableScan, hasFallbackForHeapSizing)
   }
 
   /**
@@ -287,7 +304,9 @@ abstract class BaseAutoTunerSuite extends AnyFunSuite with BeforeAndAfterEach
       platformName: String,
       offHeapLimitEnabled: Boolean,
       pySparkMemory: Option[String] = None,
-      explicitExecutorOverhead: Option[String] = None): Map[String, String] = {
+      explicitExecutorOverhead: Option[String] = None,
+      workerMemoryGB: Long = 64L,
+      extraEnforced: Map[String, String] = Map.empty): Map[String, String] = {
     val sourceProps = mutable.LinkedHashMap[String, String](
       "spark.executor.cores" -> "16",
       "spark.executor.instances" -> "2",
@@ -308,10 +327,10 @@ abstract class BaseAutoTunerSuite extends AnyFunSuite with BeforeAndAfterEach
 
     val targetClusterInfo = ToolTestUtils.buildTargetClusterInfo(
       cpuCores = Some(16),
-      memoryGB = Some(64L),
+      memoryGB = Some(workerMemoryGB),
       gpuCount = Some(1),
       gpuDevice = Some(GpuTypes.L4.toString),
-      enforcedSparkProperties = enforcedProps.toMap)
+      enforcedSparkProperties = enforcedProps.toMap ++ extraEnforced)
     val infoProvider = getMockInfoProvider(
       0, Seq(0), Seq(0.0), sourceProps, Some(testSparkVersion))
     val platform = PlatformFactory.createInstance(platformName, Some(targetClusterInfo))

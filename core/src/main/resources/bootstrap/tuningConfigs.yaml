@@ -129,6 +129,14 @@ default:
     min: 750m
     usedBy: spark.executor.memory
 
+  - name: HEAP_PER_CORE_NO_FALLBACK
+    description: >-
+      Qualification heap per core for executors with at least 8 cores when SQL stages have
+      no unsupported operators after excluding IgnorePerf. An explicit HEAP_PER_CORE default
+      takes precedence.
+    default: 1g
+    usedBy: spark.executor.memory
+
   - name: PYSPARK_MEMORY_EVIDENCE_HEADROOM_MULTIPLIER
     description: >-
       Multiplier applied to the observed p95 ProcessTreePythonVMemory executor peak when sizing
@@ -270,6 +278,73 @@ default:
       Exchange data and overrides this in the qualification section.
     default: 1.0
     usedBy: spark.sql.shuffle.partitions, spark.sql.adaptive.coalescePartitions.initialPartitionNum
+
+  # Skip-merge Qualification heuristic policy configs.
+  - name: SKIP_MERGE_HOST_RATIO
+    description: Fraction of the host off-heap limit used for skipMerge capacity planning.
+    default: 0.8
+    usedBy: spark.rapids.memory.host.partialFileBufferMemoryThreshold, spark.executor.instances
+
+  - name: SKIP_MERGE_CPU_TO_GPU_SIZE_FACTOR
+    description: >-
+      Factor applied to CPU shuffle write bytes to estimate GPU shuffle buffer footprint.
+    default: 1.0
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_NON_SQL_SHUFFLE_RATIO
+    description: >-
+      Maximum fraction of shuffle write bytes allowed from non-SQL (RDD) jobs before blocking
+      skipMerge, since skipMerge cleanup is triggered by SQLExecutionEnd.
+    default: 0.2
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_SINGLE_TASK_WRITE_BYTES
+    description: >-
+      Maximum estimated shuffle write size for a single map task before blocking skipMerge
+      to stay safely below the 2 GiB partial-file ByteBuffer spill limit.
+    default: 1536m
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_SKEW_TASK_WRITE_BYTES
+    description: >-
+      Maximum estimated shuffle write size for a single map task when shuffle skew is detected.
+    default: 1g
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_PARTIAL_FILES_PER_EXECUTOR
+    description: >-
+      Maximum estimated partial shuffle files held per executor in one SQL execution to guard
+      against open file-descriptor exhaustion if partial files spill.
+    default: 2000
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_SQL_TO_BUDGET_RATIO
+    description: >-
+      Maximum ratio of worst-SQL cumulative shuffle write per executor to the effective
+      skipMerge host memory budget.
+    default: 1.0
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MIN_SHUFFLE_PER_EXECUTOR
+    description: >-
+      Minimum worst-SQL shuffle write per executor required to expect performance benefit
+      from skipMerge (unless shuffle time share or spark.shuffle.sync indicates I/O benefit).
+    default: 64m
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MIN_SHUFFLE_TIME_RATIO
+    description: >-
+      Minimum share of shuffle write and fetch-wait time relative to total stage runtime
+      used as a positive performance signal for skipMerge.
+    default: 0.05
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
+
+  - name: SKIP_MERGE_MAX_SMALL_MAP_TASK_RATIO
+    description: >-
+      Maximum fraction of small (< 4 MiB) shuffle map tasks before blocking skipMerge when
+      32 MiB initial buffer amplification threatens the host memory budget.
+    default: 0.7
+    usedBy: spark.rapids.shuffle.multithreaded.skipMerge
 
   - name: WORKER_GPU_COUNT
     description: >-

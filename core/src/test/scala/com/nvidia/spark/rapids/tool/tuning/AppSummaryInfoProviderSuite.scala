@@ -25,7 +25,8 @@ import com.nvidia.spark.rapids.tool.{AppSummaryInfoBaseProvider, EventLogPathPro
 import com.nvidia.spark.rapids.tool.analysis.AggRawMetricsResult
 import com.nvidia.spark.rapids.tool.planparser.db.{DatabricksParseHelper, DBVersionExtractor}
 import com.nvidia.spark.rapids.tool.profiling.{AppInfoProfileResults, ApplicationSummaryInfo,
-  CollectInformation, RapidsPropertyProfileResult, SingleAppSummaryInfoProvider,
+  CollectInformation, ExecutorsRemovedProfileResult, RapidsPropertyProfileResult,
+  SingleAppSummaryInfoProvider,
   SQLPlanInfoProfileResult, StageAggGpuMetricsProfileResult}
 import com.nvidia.spark.rapids.tool.tuning.config.{ProfTuningConfigProvider, TuningConfigProvider}
 import org.scalatest.matchers.should.Matchers._
@@ -40,6 +41,16 @@ import org.apache.spark.sql.rapids.tool.util.{RapidsToolsConfUtil, SparkRuntime}
 class AppSummaryInfoProviderSuite extends BaseNoSparkSuite {
 
   private val cacheSerializerProperty = AutoTuner.CACHE_SERIALIZER_PROPERTY
+
+  test("profiling detects executor exit 137 even when no stage failed") {
+    Seq("Exit status: 137", "The executor exited with exit code 137",
+      "exit code 143", "exit status: 1370").zip(Seq(true, true, false, false)).foreach {
+      case (reason, expected) =>
+        val summary = emptySummary().copy(
+          removedExecutors = Seq(ExecutorsRemovedProfileResult("2", 120000L, reason)))
+        new SingleAppSummaryInfoProvider(null, summary).hasExecutorExit137 shouldBe expected
+    }
+  }
 
   private val sparkProperties = Map(
     "spark.master" -> "yarn",

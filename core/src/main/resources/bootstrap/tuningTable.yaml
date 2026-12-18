@@ -225,6 +225,33 @@ tuningDefinitions:
     confType:
       name: byte
       defaultUnit: MiB
+  - label: spark.executorEnv.MALLOC_ARENA_MAX
+    description: Maximum number of glibc allocation arenas per executor process.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
+  - label: spark.executorEnv.MALLOC_MMAP_THRESHOLD_
+    description: Fixed glibc threshold in bytes for allocating large blocks with mmap.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
+  - label: spark.executorEnv.MALLOC_TRIM_THRESHOLD_
+    description: Fixed glibc threshold in bytes for returning free space at the top of an arena.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+    comments:
+      missingPolicy: omit
   - label: spark.kryo.registrator
     description: >-
       Fraction of executor memory to be allocated as additional non-heap memory per executor process.
@@ -272,6 +299,21 @@ tuningDefinitions:
     category: tuning
     confType:
       name: boolean
+  - label: spark.rapids.memory.host.offHeapLimit.enabled
+    description: Enables the RAPIDS host off-heap memory limit.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: boolean
+  - label: spark.rapids.memory.host.offHeapLimit.size
+    description: Maximum RAPIDS host off-heap memory per executor, including pinned memory.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: byte
+      defaultUnit: Byte
   - label: spark.rapids.memory.pinnedPool.size
     description: The size of the pinned memory pool in bytes unless otherwise specified. Use 0 to disable the pool.
     enabled: true
@@ -280,6 +322,41 @@ tuningDefinitions:
     confType:
       name: byte
       defaultUnit: Byte
+  - label: spark.rapids.shuffle.mode
+    description: Mode used by the RAPIDS Shuffle Manager.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+  - label: spark.rapids.memory.host.partialFileBufferMemoryThreshold
+    description: Fraction of the RAPIDS host limit available for partial shuffle buffers.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: double
+  - label: spark.io.compression.codec
+    description: Spark compression codec for multithreaded shuffle.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+  - label: spark.io.compression.zstd.level
+    description: Compression level for the Spark Zstandard codec.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: int
+  - label: spark.rapids.shuffle.multithreaded.skipMerge
+    description: Serve partial shuffle files directly in multithreaded shuffle mode.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: boolean
   - label: spark.rapids.shuffle.multiThreaded.maxBytesInFlight
     description: >-
       This property controls the amount of bytes we allow in flight per Spark task.
@@ -400,6 +477,13 @@ tuningDefinitions:
     category: tuning
     confType:
       name: string
+  - label: spark.shuffle.io.numConnectionsPerPeer
+    description: Number of connections between two shuffle peers.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: int
   - label: spark.sql.adaptive.enabled
     description: >-
       When true, enable adaptive query execution, which re-optimizes the query plan in the middle of

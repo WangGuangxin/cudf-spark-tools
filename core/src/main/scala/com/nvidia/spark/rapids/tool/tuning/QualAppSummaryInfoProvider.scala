@@ -18,7 +18,8 @@ package com.nvidia.spark.rapids.tool.tuning
 
 import com.nvidia.spark.rapids.tool.AppSummaryInfoBaseProvider
 import com.nvidia.spark.rapids.tool.analysis.{AggRawMetricsResult, AppSQLPlanAnalyzer}
-import com.nvidia.spark.rapids.tool.profiling.{DataSourceProfileResult, PySparkMemoryEvidence, ShuffleInputProvenance, ShuffleStageInputAnalysis}
+import com.nvidia.spark.rapids.tool.planparser.ops.OpActions
+import com.nvidia.spark.rapids.tool.profiling.{DataSourceProfileResult, PySparkMemoryEvidence, ShuffleInputProvenance, ShuffleStageInputAnalysis, SkipMergeShuffleEvidence}
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.tool.plangraph.ToolsPlanGraph
@@ -77,6 +78,24 @@ class QualAppSummaryInfoProvider(
   }
 
   override def hasSqlCacheEvidence: Boolean = appInfo.hasSqlCacheEvidence
+
+  override lazy val hasInMemoryTableScan: Boolean = appAggStats.exists { summary =>
+    summary.planInfo.exists(_.execInfo.exists { node =>
+      def isScan(name: String): Boolean =
+        name == "InMemoryTableScan" || name == "InMemoryTableScanExec" ||
+          name.startsWith("Scan In-memory table ")
+      isScan(node.exec) || node.children.exists(_.exists(child => isScan(child.exec)))
+    })
+  }
+
+  // An unsupported operator's estimated task time can round down to zero.
+  override lazy val hasFallbackForHeapSizing: Boolean = appAggStats.exists { summary =>
+    summary.stageInfo.exists(_.unsupportedExecs.exists(_.getOpAction != OpActions.IgnorePerf))
+  }
+
+  override lazy val hasNoFallbackForHeapSizing: Boolean = appAggStats.exists { summary =>
+    summary.sqlDataframeTaskDuration > 0 && summary.stageInfo.nonEmpty && !hasFallbackForHeapSizing
+  }
 
   def getAppID: String = appInfo.appId
 
@@ -154,6 +173,36 @@ class QualAppSummaryInfoProvider(
     }
   }
 
+  override def getLargestCpuShuffleReadPerExecutor(
+      targetExecutors: Int, executorTaskSlots: Int): Option[(Long, Double)] = {
+    if (appInfo.gpuMode || appInfo.stageManager.getFailedStages.nonEmpty) {
+      None
+    } else {
+      rawAggMetrics.stageAggs.iterator
+        .filter(row => row.numTasks >= targetExecutors && row.srTotalBytesReadSum > 0 &&
+          row.duration.exists(_ > 0))
+        .map { row =>
+          val evenShare = row.srTotalBytesReadSum.toDouble / targetExecutors
+          val taskReads = appInfo.taskManager.getAllTasksStageAttempt(row.id.toInt).iterator
+            .filter(task => task.successful && !task.speculative)
+            .map(_.sr_totalBytesRead).toArray
+          val estimate = if (taskReads.length >= 20) {
+            // The upper tail can matter even when the stage-wide share fits. Use a sampled
+            // task wave bounded by the total observed bytes, not an allocation prediction.
+            java.util.Arrays.sort(taskReads)
+            val p95 = taskReads(math.ceil(taskReads.length * 0.95).toInt - 1)
+            val slots = math.min(executorTaskSlots, math.ceil(
+              row.numTasks.toDouble / targetExecutors).toInt)
+            math.max(evenShare, math.min(row.srTotalBytesReadSum.toDouble, p95.toDouble * slots))
+          } else {
+            evenShare
+          }
+          (row.id, estimate)
+        }
+        .reduceOption { (left, right) => if (left._2 >= right._2) left else right }
+    }
+  }
+
   override def getClassPathEntries: Map[String, String] = {
     appInfo.classpathEntries
   }
@@ -166,6 +215,10 @@ class QualAppSummaryInfoProvider(
     sqlAnalyzer
       .map(_.shuffleStageInputAnalysis)
       .getOrElse(ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Estimated))
+  }
+
+  override lazy val getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = {
+    SkipMergeShuffleEvidence.fromQualificationApp(appInfo, rawAggMetrics.stageAggs)
   }
 
   override def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = {
