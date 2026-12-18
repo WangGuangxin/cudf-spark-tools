@@ -1971,7 +1971,6 @@ abstract class AutoTuner(
           prof.gpuShuffleStagesWithContainerOom.nonEmpty
         case _ => false
       },
-      hasShuffleStageSpill = appInfoProvider.getShuffleStagesWithPosSpilling.nonEmpty,
       hasShuffleSkew = appInfoProvider.getShuffleSkewStages.nonEmpty,
       hostLimitMB = memory.rapidsHostLimit.map(_.sizeMB).getOrElse(0L),
       effectivePinnedMB = effectivePinnedMB,
@@ -2037,16 +2036,23 @@ abstract class AutoTuner(
     if (!existingEnabled && (existing.isDefined || !canTuneShuffleProperty(key))) {
       return
     }
+    // Switching from LZ4 to Zstd level 3 is estimated to reduce shuffle bytes by 40%.
+    // Use 60% of the measured write volume only when recommending this codec change.
     val policyConfig = SkipMergePolicyConfig.fromProvider(configProvider)
+      .copy(compressionFactor = if (useZstdForShuffle) 0.6 else 1.0)
     val input = buildSkipMergePolicyInput(memory, executorCores)
-    // Do not discount capacity for the suggested codec. Compression varies by workload.
     val count = for {
       evidence <- input.evidence
       if canTuneShuffleProperty("spark.executor.instances")
       if getPropertyValue("spark.dynamicAllocation.enabled").forall(_.equalsIgnoreCase("false"))
       n <- SkipMergeShufflePolicy.requiredExecutors(evidence, input.hostLimitMB,
-        input.partialFileMemoryThreshold, policyConfig.cpuToGpuSizeFactor)
-    } yield n
+        input.partialFileMemoryThreshold, policyConfig.sizingFactor)
+    } yield {
+      logInfo(s"skipMerge sizing: write=${evidence.shuffleSizingBytes} bytes, " +
+        s"max SQL write=${evidence.maxSqlShuffleWriteBytes} bytes, " +
+        s"size factor=${policyConfig.sizingFactor}, executors=$n")
+      n
+    }
     // Evaluate capacity against the proposed cluster before deciding whether to enable skipMerge.
     val decision = SkipMergeShufflePolicy.evaluate(
       input.copy(targetExecutors = count.getOrElse(input.targetExecutors)), policyConfig)

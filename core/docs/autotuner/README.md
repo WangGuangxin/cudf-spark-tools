@@ -23,3 +23,22 @@ Each page identifies the properties the heuristic recommends, the inputs it read
 | [GPU task concurrency](gpu-concurrency.md) | `spark.rapids.sql.concurrentGpuTasks` | Selects the legacy device-capacity calculation or a profiling evidence path that seeds GPU memory admission from the largest historical task footprint. |
 
 This catalog is intentionally incremental and is not an exhaustive inventory of AutoTuner behavior.
+
+## Comparing OnPrem workers in qualification
+
+Add `candidateWorkers` to a target cluster file to evaluate alternatives using the same parsed application and shuffle metrics.
+Keep `workerInfo` for the standard recommendations. Each candidate has its own tuning state and can override shared enforced settings.
+
+```yaml
+workerInfo: {cpuCores: 32, memoryGB: 188, gpu: {count: 1, name: A10}}
+candidateWorkers:
+  - id: small
+    cpuCores: 8
+    memoryGB: 30
+    gpu: {count: 1, name: A10}
+    enforced: {spark.executor.memory: 8g}
+  - {id: large, cpuCores: 48, memoryGB: 310, gpu: {count: 1, name: A10}}
+```
+
+Read each report at `qual_core_output/tuning_apps/<app-id>/candidates/<id>/recommendations.log`.
+Use unique IDs matching `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Callers choose the candidate and supply platform pricing.

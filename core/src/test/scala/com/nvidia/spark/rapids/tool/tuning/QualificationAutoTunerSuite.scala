@@ -36,7 +36,7 @@ import org.scalatest.prop.TableDrivenPropertyChecks._
 import org.apache.spark.sql.TrampolineUtil
 import org.apache.spark.sql.rapids.tool.{MatchingInstanceTypeNotFoundException, RecommendedClusterInfo}
 import org.apache.spark.sql.rapids.tool.qualification.QualificationAppInfo
-import org.apache.spark.sql.rapids.tool.util.{FSUtils, RapidsToolsConfUtil, SparkRuntime}
+import org.apache.spark.sql.rapids.tool.util.{FSUtils, PropertiesLoader, RapidsToolsConfUtil, SparkRuntime}
 
 /**
  * Suite to test the Qualification Tool's AutoTuner
@@ -110,6 +110,34 @@ class QualificationAutoTunerSuite extends BaseAutoTunerSuite {
         assertExpectedLinesExist(Seq(
           s"--conf spark.executor.cores=$cores",
           s"--conf spark.executor.memory=$expectedHeap"), output)
+      }
+    }
+  }
+
+  test("Qualification candidate workers validate ids and isolate enforced settings") {
+    val yaml =
+      """workerInfo: {cpuCores: 32, memoryGB: 188, gpu: {count: 1, name: A10}}
+        |sparkProperties:
+        |  enforced: {spark.sql.files.maxPartitionBytes: 512M}
+        |candidateWorkers:
+        |  - id: small
+        |    cpuCores: 8
+        |    memoryGB: 30
+        |    gpu: {count: 1, name: A10}
+        |    enforced: {spark.executor.memory: 8g}
+        |  - {id: large, cpuCores: 56, memoryGB: 346, gpu: {count: 1, name: A10}}
+        |""".stripMargin
+    val loader = PropertiesLoader[TargetClusterProps]
+    val cluster = loader.loadFromContent(yaml).get
+    val targets = cluster.candidateTargets.toMap
+    assert(targets("large").workerInfo.cpuCores == 56)
+    assert(targets("small").sparkProperties.enforced.get("spark.executor.memory") == "8g")
+    assert(targets("large").sparkProperties.enforcedPropertiesMap ==
+      Map("spark.sql.files.maxPartitionBytes" -> "512M"))
+    assert(cluster.workerInfo.cpuCores == 32)
+    Seq("small", "../escape").foreach { invalid =>
+      intercept[IllegalArgumentException] {
+        loader.loadFromContent(yaml.replace("id: large", "id: " + invalid))
       }
     }
   }

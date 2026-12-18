@@ -56,12 +56,10 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       totalShuffleWriteTimeMs: Long = 15000L,
       totalShuffleReadFetchWaitTimeMs: Long = 5000L,
       totalStageRunTimeMs: Long = 100000L,
-      maxRemoteReadRatio: Double = 0.5,
       hasFailedStages: Boolean = false,
       hasFetchFailedOrFdFailure: Boolean = false,
       hasEstimatedMultiBatchMap: Boolean = true,
       maxStageShuffleReadTasks: Int = 200,
-      hasLargeHighFanoutRemoteStage: Boolean = false,
       sqlShuffleSummaries: Seq[SqlShuffleSummary] = Seq.empty,
       hasLargeSinglePartitionShuffle: Boolean = false): SkipMergeShuffleEvidence = {
     SkipMergeShuffleEvidence(
@@ -79,12 +77,10 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       totalShuffleWriteTimeMs = totalShuffleWriteTimeMs,
       totalShuffleReadFetchWaitTimeMs = totalShuffleReadFetchWaitTimeMs,
       totalStageRunTimeMs = totalStageRunTimeMs,
-      maxRemoteReadRatio = maxRemoteReadRatio,
       hasFailedStages = hasFailedStages,
       hasFetchFailedOrFdFailure = hasFetchFailedOrFdFailure,
       hasEstimatedMultiBatchMap = hasEstimatedMultiBatchMap,
       maxStageShuffleReadTasks = maxStageShuffleReadTasks,
-      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage,
       sqlShuffleSummaries = sqlShuffleSummaries,
       hasLargeSinglePartitionShuffle = hasLargeSinglePartitionShuffle
     )
@@ -94,7 +90,6 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       hasSqlCacheEvidence: Boolean = false,
       applicationHadOom: Boolean = false,
       hasContainerOom: Boolean = false,
-      hasShuffleStageSpill: Boolean = false,
       hasShuffleSkew: Boolean = false,
       hostLimitMB: Long = 56L * 1024L,
       effectivePinnedMB: Long = 16L * 1024L,
@@ -110,7 +105,6 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       hasSqlCacheEvidence = hasSqlCacheEvidence,
       applicationHadOom = applicationHadOom,
       hasContainerOom = hasContainerOom,
-      hasShuffleStageSpill = hasShuffleStageSpill,
       hasShuffleSkew = hasShuffleSkew,
       hostLimitMB = hostLimitMB,
       effectivePinnedMB = effectivePinnedMB,
@@ -300,19 +294,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
           maxSqlShuffleWriteBytes = 60L * GiB,
           maxStageShuffleWriteBytes = 20L * GiB))))
     sqlOverrun.shouldEnable shouldBe false
-    sqlOverrun.asInstanceOf[SkipMergeDecision.Block].reason should include("cumulative SQL")
-
-    // With CPU shuffle spill, effective budget tightens by 0.7x (28g * 0.7 = 19.6g)
-    val spillOverrun = SkipMergeShufflePolicy.evaluate(
-      healthyInput(
-        hasShuffleStageSpill = true,
-        hostLimitMB = 56L * 1024L,
-        effectivePinnedMB = 16L * 1024L,
-        targetExecutors = 2,
-        evidence = Some(healthyEvidence(
-          maxSqlShuffleWriteBytes = 44L * GiB,
-          maxStageShuffleWriteBytes = 20L * GiB))))
-    spillOverrun.shouldEnable shouldBe false
+    sqlOverrun.asInstanceOf[SkipMergeDecision.Block].reason should include("peak shuffle write")
 
     // Many tiny map tasks (< 4 MiB) inflating 32 MiB initial buffers beyond 70% of budget
     val smallMapOverrun = SkipMergeShufflePolicy.evaluate(
@@ -332,7 +314,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     smallMapOverrun.asInstanceOf[SkipMergeDecision.Block].reason should include("amplification")
   }
 
-  test("SkipMergeShufflePolicy enforces performance benefit gates and high-fanout risk") {
+  test("SkipMergeShufflePolicy enforces minimum shuffle benefit") {
     val noShuffle = SkipMergeShufflePolicy.evaluate(
       healthyInput(evidence = Some(healthyEvidence(totalShuffleWriteBytes = 0L))))
     noShuffle.shouldEnable shouldBe false
@@ -379,47 +361,18 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
         totalStageRunTimeMs = 100000L))))
     tinyHighTimeRatio.shouldEnable shouldBe false
     tinyHighTimeRatio.asInstanceOf[SkipMergeDecision.Block].reason should include("floor")
+  }
 
-    // High-fanout remote read uses targetExecutors remote ratio (7/8 = 0.875 >= 0.85)
-    val highFanoutOnLargeGpuCluster = SkipMergeShufflePolicy.evaluate(
-      healthyInput(
-        targetExecutors = 8,
-        evidence = Some(healthyEvidence(
-          maxTaskShuffleWriteBytes = 600L * MiB,
-          maxStageShuffleReadTasks = 600,
-          maxRemoteReadRatio = 0.5,
-          hasLargeHighFanoutRemoteStage = false,
-          totalShuffleWriteTimeMs = 3000L,
-          totalStageRunTimeMs = 100000L))))
-    highFanoutOnLargeGpuCluster.shouldEnable shouldBe false
-    highFanoutOnLargeGpuCluster.asInstanceOf[SkipMergeDecision.Block].reason should
-      include("High-fanout")
-
-    // Source CPU high remote ratio (20 CPU executors) is NOT falsely blocked on 2 GPU executors
-    // where target remote read ratio drops to 0.5 (< 0.85)
-    val cpuHighFanoutMigratedToSmallGpuCluster = SkipMergeShufflePolicy.evaluate(
-      healthyInput(
-        targetExecutors = 2,
-        evidence = Some(healthyEvidence(
-          maxTaskShuffleWriteBytes = 600L * MiB,
-          maxStageShuffleReadTasks = 600,
-          maxRemoteReadRatio = 0.95,
-          hasLargeHighFanoutRemoteStage = true,
-          totalShuffleWriteTimeMs = 3000L,
-          totalStageRunTimeMs = 100000L))))
-    cpuHighFanoutMigratedToSmallGpuCluster.shouldEnable shouldBe true
-
-    // Unknown targetExecutors falls back to source hasLargeHighFanoutRemoteStage
-    val highFanoutUnknownTarget = SkipMergeShufflePolicy.evaluate(
-      healthyInput(
-        targetExecutors = 0,
-        evidence = Some(healthyEvidence(
-          hasLargeHighFanoutRemoteStage = true,
-          totalShuffleWriteTimeMs = 3000L,
-          totalStageRunTimeMs = 100000L))))
-    highFanoutUnknownTarget.shouldEnable shouldBe false
-    highFanoutUnknownTarget.asInstanceOf[SkipMergeDecision.Block].reason should
-      include("High-fanout")
+  test("large shuffle fanout and low write time alone do not block skipMerge") {
+    val evidence = healthyEvidence(
+      maxTaskShuffleWriteBytes = 600L * MiB,
+      maxStageShuffleReadTasks = 600,
+      totalShuffleWriteTimeMs = 3000L,
+      totalStageRunTimeMs = 100000L)
+    Seq(0, 2, 8).foreach { count =>
+      val input = healthyInput(targetExecutors = count, evidence = Some(evidence))
+      SkipMergeShufflePolicy.evaluate(input).shouldEnable shouldBe true
+    }
   }
 
   test("SkipMergePolicyConfig loads defaults and user overrides from TuningConfigProvider") {
@@ -440,7 +393,33 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     custom.maxPartialFilesPerExecutor shouldBe 1500
   }
 
-  test("skipMerge sizes peak SQL writes, rounds up and handles missing capacity") {
+  test("skipMerge uses consecutive submitted stages within each SQL execution") {
+    import SkipMergeShuffleEvidence.{peakThreeStageBytes, StageWrite}
+    val stages = Seq(
+      StageWrite(1, 10, Some(1L), 40L),
+      StageWrite(1, 20, Some(4L), 50L),
+      StageWrite(1, 30, Some(2L), 0L),
+      StageWrite(1, 40, Some(2L), 10L))
+    peakThreeStageBytes(stages.reverse) shouldBe 60L
+    peakThreeStageBytes(stages.updated(0, stages.head.copy(submitted = None))) shouldBe 90L
+    val short = Seq(StageWrite(2, 50, Some(5L), 41L), StageWrite(2, 51, Some(6L), 39L))
+    peakThreeStageBytes(stages ++ short) shouldBe 80L
+    peakThreeStageBytes(short.take(1)) shouldBe 41L
+    peakThreeStageBytes(Seq.empty) shouldBe 0L
+    peakThreeStageBytes(short :+ StageWrite(2, 52, None, Long.MaxValue)) shouldBe Long.MaxValue
+  }
+
+  test("skipMerge sizing and capacity checks use the same peak window") {
+    val ev = healthyEvidence(totalShuffleWriteBytes = 100 * GiB,
+      maxSqlShuffleWriteBytes = 100 * GiB, maxStageShuffleWriteBytes = 20 * GiB)
+      .copy(peakStageWindowBytes = Some(50 * GiB))
+    SkipMergeShufflePolicy.requiredExecutors(ev, 56 * 1024L, 0.5, 1.0) shouldBe Some(2)
+    SkipMergeShufflePolicy.evaluate(healthyInput(evidence = Some(ev))).shouldEnable shouldBe true
+    SkipMergeShufflePolicy.evaluate(healthyInput(evidence = Some(ev),
+      targetExecutors = 1)).shouldEnable shouldBe false
+  }
+
+  test("skipMerge falls back to peak SQL writes when window metrics are missing") {
     val ev = healthyEvidence(maxSqlShuffleWriteBytes = 80 * GiB,
       totalShuffleWriteBytes = 240 * GiB)
     def count(bytes: Long, limit: Long = 102400L, ratio: Double = 0.8) =
@@ -468,6 +447,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
         cacheScan: Boolean = false,
         fallback: Boolean = false,
         pinCount: Boolean = true,
+        spillingStages: Set[Long] = Set.empty,
         source: Map[String, String] = Map.empty,
         enforced: Map[String, String] = Map.empty): (Map[String, String], String) = {
       val props = mutable.LinkedHashMap(
@@ -480,6 +460,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       props ++= source
       val info = getMockInfoProvider(
         0.0, Seq(0L), Seq(0.0), props, Some("3.5.1"),
+        shuffleStagesWithPosSpilling = spillingStages,
         hasSqlCache = hasSqlCache || cacheScan,
         hasInMemoryTableScan = cacheScan,
         hasFallbackForHeapSizing = fallback,
@@ -517,21 +498,42 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     val level = "spark.io.compression.zstd.level"
     val threshold = "spark.rapids.memory.host.partialFileBufferMemoryThreshold"
     val instanceKey = "spark.executor.instances"
+    // Q1 fits the host budget with 15 executors, even with spill in CPU shuffle stages.
+    val q1 = healthyEvidence(totalShuffleWriteBytes = 2111555662956L,
+      maxSqlShuffleWriteBytes = 2111555662956L, maxStageShuffleWriteBytes = 996L * GiB,
+      maxTaskShuffleWriteBytes = 730L * MiB, maxStageShuffleReadTasks = 1440,
+      totalShuffleWriteTimeMs = 78020994L, totalStageRunTimeMs = 1158027187L)
+      .copy(peakStageWindowBytes = Some(2083042783650L))
+    Seq(Set.empty[Long], Set(6L, 7L, 8L)).foreach { stages =>
+      val (recs, comments) = runQualification(evidence = Some(q1), pinCount = false,
+        fallback = true, spillingStages = stages)
+      withClue(comments) { recs.get(skipMerge) shouldBe Some("true") }
+      recs(instanceKey) shouldBe "15"
+    }
+
     val (sized, reasons) = runQualification(evidence = q5, pinCount = false)
     withClue(reasons) { sized.get(skipMerge) shouldBe Some("true") }
     sized("spark.executor.memory") shouldBe "24g"
-    sized(instanceKey) shouldBe "2"
+    sized(instanceKey) shouldBe "1"
     sized(threshold) shouldBe "0.8"
     sized(codec) shouldBe "zstd"
     sized(level) shouldBe "3"
     val (lz4, _) = runQualification(evidence = q5, pinCount = false,
       source = Map(codec -> "lz4"), enforced = Map(threshold -> "0.4"))
     lz4(codec) shouldBe "zstd"
-    lz4(instanceKey) shouldBe "3"
+    lz4(instanceKey) shouldBe "2"
+    val (zstd, _) = runQualification(evidence = q5, pinCount = false,
+      source = Map(codec -> "zstd", level -> "3"))
+    zstd(instanceKey) shouldBe "2"
+    val (uncompressed, _) = runQualification(evidence = q5, pinCount = false,
+      source = Map("spark.shuffle.compress" -> "false"))
+    uncompressed(instanceKey) shouldBe "2"
+    uncompressed.get(codec) shouldBe None
     val (snappy, _) = runQualification(evidence = q5, pinCount = false,
       source = Map(codec -> "snappy"))
     snappy.get(codec) should not be Some("zstd")
     snappy.get(level) shouldBe None
+    snappy(instanceKey) shouldBe "2"
     val (disabled, _) = runQualification(evidence = q5, pinCount = false,
       enforced = Map(skipMerge -> "false"))
     disabled.get(codec) shouldBe None
@@ -545,7 +547,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     val cached = runQualification(cacheScan = true, evidence = q5, pinCount = false)._1
     cached("spark.executor.memory") shouldBe "64g"
     cached(skipMerge) shouldBe "true"
-    cached(instanceKey) shouldBe "2"
+    cached(instanceKey) shouldBe "1"
     cached(codec) shouldBe "zstd"
     cached.get(AutoTuner.IN_MEMORY_TABLE_SCAN_PROPERTY) shouldBe None
     runQualification(cacheScan = true)._1.get(skipMerge) shouldBe None
@@ -570,6 +572,7 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
 
     // 3. Over-budget CPU evidence blocks skipMerge with explanation
     val (overRecs, overComments) = runQualification(
+      source = Map(codec -> "zstd"),
       evidence = Some(healthyEvidence(
         maxSqlShuffleWriteBytes = 80L * GiB,
         maxStageShuffleWriteBytes = 40L * GiB)))
@@ -647,6 +650,8 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     okEvidence.hasFailedStages shouldBe false
     okEvidence.totalShuffleWriteBytes should be > 0L
     okEvidence.maxSqlShuffleWriteBytes should be > 0L
+    okEvidence.peakStageWindowBytes.get should be > 0L
+    okEvidence.shuffleSizingBytes should be <= okEvidence.maxSqlShuffleWriteBytes
     okEvidence.maxSqlShuffleMapTasks should be > 0
 
     // Synthetic event log with a FetchFailed stage failure is detected and blocks skipMerge

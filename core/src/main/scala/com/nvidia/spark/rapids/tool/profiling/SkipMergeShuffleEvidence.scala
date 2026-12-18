@@ -62,14 +62,15 @@ case class SkipMergeShuffleEvidence(
     totalShuffleWriteTimeMs: Long,
     totalShuffleReadFetchWaitTimeMs: Long,
     totalStageRunTimeMs: Long,
-    maxRemoteReadRatio: Double,
     hasFailedStages: Boolean,
     hasFetchFailedOrFdFailure: Boolean,
     hasEstimatedMultiBatchMap: Boolean,
     maxStageShuffleReadTasks: Int,
-    hasLargeHighFanoutRemoteStage: Boolean,
     sqlShuffleSummaries: Seq[SqlShuffleSummary] = Seq.empty,
-    hasLargeSinglePartitionShuffle: Boolean = false) {
+    hasLargeSinglePartitionShuffle: Boolean = false,
+    peakStageWindowBytes: Option[Long] = None) {
+
+  def shuffleSizingBytes: Long = peakStageWindowBytes.getOrElse(maxSqlShuffleWriteBytes)
 
   def estimateMaxSqlPartialFiles(
       batchWriteBytes: Long,
@@ -111,14 +112,6 @@ case class SkipMergeShuffleEvidence(
       0.0
     }
   }
-
-  def shuffleWriteTimeRatio: Double = {
-    if (totalStageRunTimeMs > 0L) {
-      totalShuffleWriteTimeMs.toDouble / totalStageRunTimeMs.toDouble
-    } else {
-      0.0
-    }
-  }
 }
 
 object SkipMergeShuffleEvidence {
@@ -128,8 +121,6 @@ object SkipMergeShuffleEvidence {
   val BUFFER_EXPANSION_MARGIN: Double = 1.2
   val SMALL_MAP_TASK_BYTES: Long = 4L * 1024L * 1024L
   val LARGE_MAP_WRITE_BYTES: Long = 512L * 1024L * 1024L
-  val HIGH_FANOUT_REDUCE_TASKS: Int = 500
-  val HIGH_REMOTE_READ_RATIO: Double = 0.85
   val DEFAULT_TARGET_BATCH_SIZE_BYTES: Long = 1024L * 1024L * 1024L
   val MULTI_BATCH_WRITE_TO_BATCH_RATIO: Double = 0.5
   private val DEFAULT_MULTI_BATCH_INPUT_BYTES: Long = 1024L * 1024L * 1024L
@@ -143,6 +134,23 @@ object SkipMergeShuffleEvidence {
     "container killed",
     "exit code 137"
   )
+
+  private[tool] case class StageWrite(
+      sqlId: Long, stageId: Int, submitted: Option[Long], bytes: Long)
+
+  // Approximate the active shuffle volume within one SQL execution. Zero-write stages
+  // occupy a window slot. If timestamps are incomplete, order the entire SQL by stage ID.
+  private[tool] def peakThreeStageBytes(stages: Seq[StageWrite]): Long = {
+    stages.groupBy(_.sqlId).valuesIterator.map { sqlStages =>
+      val ordered = if (sqlStages.forall(_.submitted.isDefined)) {
+        sqlStages.sortBy(s => (s.submitted, s.stageId))
+      } else {
+        sqlStages.sortBy(_.stageId)
+      }
+      ordered.iterator.map(_.bytes).sliding(3)
+        .map(_.foldLeft(0L)(saturatingAdd)).max
+    }.foldLeft(0L)(math.max)
+  }
 
   private case class SqlShuffleTotals(
       var writeBytes: Long = 0L,
@@ -184,6 +192,14 @@ object SkipMergeShuffleEvidence {
       stageToSqlId.put(stageId, sqlId)
     }
 
+    val submitted = appInfo.stageManager.getAllStages.iterator.map { stage =>
+      stage.stageInfo.stageId -> stage.stageInfo.submissionTime
+    }.toMap
+    val stageWrites = stageAggs.filter(_.numTasks > 0).flatMap { row =>
+      val id = row.id.toInt
+      stageToSqlId.get(id).map(StageWrite(_, id, submitted.get(id).flatten, row.swBytesWrittenSum))
+    }
+
     var totalShuffleWriteBytes = 0L
     var totalShuffleReadBytes = 0L
     var nonSqlShuffleWriteBytes = 0L
@@ -195,9 +211,7 @@ object SkipMergeShuffleEvidence {
     var totalShuffleWriteTimeMs = 0L
     var totalShuffleReadFetchWaitTimeMs = 0L
     var totalStageRunTimeMs = 0L
-    var maxRemoteReadRatio = 0.0
     var maxStageShuffleReadTasks = 0
-    var hasHighFanoutRemoteReadStage = false
     var hasEstimatedMultiBatchMap = false
     var hasLargeSinglePartitionShuffle = false
 
@@ -219,16 +233,8 @@ object SkipMergeShuffleEvidence {
       }
 
       if (row.srTotalBytesReadSum > 0L) {
-        val remoteRatio = row.srRemoteBytesReadSum.toDouble / row.srTotalBytesReadSum.toDouble
-        if (remoteRatio > maxRemoteReadRatio) {
-          maxRemoteReadRatio = remoteRatio
-        }
         if (row.numTasks > maxStageShuffleReadTasks) {
           maxStageShuffleReadTasks = row.numTasks
-        }
-        if (row.numTasks >= HIGH_FANOUT_REDUCE_TASKS &&
-            remoteRatio >= HIGH_REMOTE_READ_RATIO) {
-          hasHighFanoutRemoteReadStage = true
         }
         if (row.srTotalBytesReadSum >= LARGE_MAP_WRITE_BYTES && row.numTasks == 1) {
           hasLargeSinglePartitionShuffle = true
@@ -322,9 +328,6 @@ object SkipMergeShuffleEvidence {
         largeTaskWriteGroups = totals.largeTaskWriteGroups.toSeq)
     }.toSeq
 
-    val hasLargeHighFanoutRemoteStage =
-      maxTaskShuffleWriteBytes >= LARGE_MAP_WRITE_BYTES && hasHighFanoutRemoteReadStage
-
     Some(SkipMergeShuffleEvidence(
       totalShuffleWriteBytes = totalShuffleWriteBytes,
       totalShuffleReadBytes = totalShuffleReadBytes,
@@ -340,14 +343,14 @@ object SkipMergeShuffleEvidence {
       totalShuffleWriteTimeMs = totalShuffleWriteTimeMs,
       totalShuffleReadFetchWaitTimeMs = totalShuffleReadFetchWaitTimeMs,
       totalStageRunTimeMs = totalStageRunTimeMs,
-      maxRemoteReadRatio = maxRemoteReadRatio,
       hasFailedStages = hasFailedStages,
       hasFetchFailedOrFdFailure = hasFetchFailedOrFdFailure,
       hasEstimatedMultiBatchMap = hasEstimatedMultiBatchMap,
       maxStageShuffleReadTasks = maxStageShuffleReadTasks,
-      hasLargeHighFanoutRemoteStage = hasLargeHighFanoutRemoteStage,
       sqlShuffleSummaries = sqlShuffleSummaries,
-      hasLargeSinglePartitionShuffle = hasLargeSinglePartitionShuffle
+      hasLargeSinglePartitionShuffle = hasLargeSinglePartitionShuffle,
+      peakStageWindowBytes =
+        if (stageWrites.isEmpty) None else Some(peakThreeStageBytes(stageWrites))
     ))
   }
 }

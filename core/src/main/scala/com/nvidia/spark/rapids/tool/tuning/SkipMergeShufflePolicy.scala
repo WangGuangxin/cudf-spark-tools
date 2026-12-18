@@ -37,7 +37,12 @@ case class SkipMergePolicyConfig(
     maxSqlToBudgetRatio: Double,
     minShufflePerExecutorBytes: Long,
     minShuffleTimeRatio: Double,
-    maxSmallMapTaskRatio: Double)
+    maxSmallMapTaskRatio: Double,
+    compressionFactor: Double = 1.0) {
+
+  // Only apply codec savings to aggregate capacity. Keep per-task safety checks conservative.
+  def sizingFactor: Double = cpuToGpuSizeFactor * compressionFactor
+}
 
 object SkipMergePolicyConfig {
   val CPU_TO_GPU_SIZE_FACTOR_KEY = "SKIP_MERGE_CPU_TO_GPU_SIZE_FACTOR"
@@ -104,7 +109,6 @@ case class SkipMergePolicyInput(
     hasSqlCacheEvidence: Boolean,
     applicationHadOom: Boolean,
     hasContainerOom: Boolean,
-    hasShuffleStageSpill: Boolean,
     hasShuffleSkew: Boolean,
     hostLimitMB: Long,
     effectivePinnedMB: Long,
@@ -139,7 +143,7 @@ object SkipMergeDecision {
  * 1. Stability & correctness: block unverified cache use, pure RDD
  *    shuffles, OOM / failed stages, skew / 2 GiB buffer cliff, FD pressure, host-memory overrun.
  * 2. Performance benefit: require meaningful shuffle volume or shuffle I/O share that fits
- *    within the executor's host memory budget and avoid high-fanout remote lock-contention cases.
+ *    within the executor's host memory budget.
  */
 object SkipMergeShufflePolicy {
   private val BYTES_PER_MIB: Double = 1024.0 * 1024.0
@@ -147,16 +151,15 @@ object SkipMergeShufflePolicy {
   private val SMALL_MAP_AMPLIFICATION_LIMIT: Double = 4.0
   private val SMALL_MAP_BUDGET_FRACTION: Double = 0.6
   private val MIN_ABSOLUTE_SHUFFLE_PER_EXEC_MIB: Double = 16.0
-  private val SPILL_BUDGET_SAFETY_FACTOR: Double = 0.7
-  private val HIGH_FANOUT_WRITE_TIME_CUTOFF: Double = 0.10
 
-  // Buffers survive until SQLExecutionEnd. Count writes once per SQL, not reads plus writes.
+  // Size for the peak three-stage write window. Buffers can survive until SQLExecutionEnd,
+  // so this estimates working volume and does not guarantee spill-free execution.
   def requiredExecutors(
       evidence: SkipMergeShuffleEvidence,
       hostLimitMB: Long,
       ratio: Double,
       sizeFactor: Double): Option[Int] = {
-    val bytes = evidence.maxSqlShuffleWriteBytes
+    val bytes = evidence.shuffleSizingBytes
     val budget = hostLimitMB * BYTES_PER_MIB * ratio
     if (bytes <= 0 || hostLimitMB <= 0 || !(ratio > 0 && ratio <= 1) ||
         !(sizeFactor > 0) || sizeFactor.isInfinity) {
@@ -272,7 +275,7 @@ object SkipMergeShufflePolicy {
     }
 
     val estMaxStageWritePerExecMB = if (targetExecutors > 0) {
-      (ev.maxStageShuffleWriteBytes.toDouble * config.cpuToGpuSizeFactor) /
+      (ev.maxStageShuffleWriteBytes.toDouble * config.sizingFactor) /
         (targetExecutors.toDouble * BYTES_PER_MIB)
     } else {
       0.0
@@ -310,15 +313,13 @@ object SkipMergeShufflePolicy {
           isStabilityRisk = true)
       }
 
-      val ratioLimit = if (input.hasShuffleStageSpill) {
-        config.maxSqlToBudgetRatio * SPILL_BUDGET_SAFETY_FACTOR
-      } else {
-        config.maxSqlToBudgetRatio
-      }
-      val sqlBudgetCapMB = effectiveShuffleBudgetMB * ratioLimit
-      if (estMaxSqlWritePerExecMB > sqlBudgetCapMB) {
+      // CPU stage spill can come from sorts or aggregates unrelated to shuffle buffers.
+      val sqlBudgetCapMB = effectiveShuffleBudgetMB * config.maxSqlToBudgetRatio
+      val sizingWritePerExecMB = (ev.shuffleSizingBytes.toDouble * config.sizingFactor) /
+        (targetExecutors.toDouble * BYTES_PER_MIB)
+      if (sizingWritePerExecMB > sqlBudgetCapMB) {
         return SkipMergeDecision.Block(
-          s"Estimated cumulative SQL shuffle write (~${estMaxSqlWritePerExecMB.toLong}m/" +
+          s"Estimated peak shuffle write (~${sizingWritePerExecMB.toLong}m/" +
             s"executor) exceeds effective skipMerge memory budget (${sqlBudgetCapMB.toLong}m), " +
             "risking high spill or FILE_ONLY random-read fallback.",
           isStabilityRisk = true)
@@ -358,22 +359,6 @@ object SkipMergeShufflePolicy {
             s"share ($timePct%) are too small for skipMerge to provide meaningful benefit.",
           isStabilityRisk = false)
       }
-    }
-
-    val hasTargetHighFanoutRemoteStage = if (targetExecutors > 0) {
-      val targetRemoteReadRatio = (targetExecutors - 1).toDouble / targetExecutors.toDouble
-      estMaxTaskWriteBytes >= SkipMergeShuffleEvidence.LARGE_MAP_WRITE_BYTES &&
-        ev.maxStageShuffleReadTasks >= SkipMergeShuffleEvidence.HIGH_FANOUT_REDUCE_TASKS &&
-        targetRemoteReadRatio >= SkipMergeShuffleEvidence.HIGH_REMOTE_READ_RATIO
-    } else {
-      ev.hasLargeHighFanoutRemoteStage
-    }
-    if (hasTargetHighFanoutRemoteStage &&
-        ev.shuffleWriteTimeRatio < HIGH_FANOUT_WRITE_TIME_CUTOFF) {
-      return SkipMergeDecision.Block(
-        "High-fanout remote shuffle reads from large map outputs risk 64 KiB heap-copy and " +
-          "handle-lock contention outweighing merge savings.",
-        isStabilityRisk = false)
     }
 
     val signals = ArrayBuffer.empty[String]

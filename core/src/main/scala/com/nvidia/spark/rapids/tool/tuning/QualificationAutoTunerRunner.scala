@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.tool.tuning
 
 import scala.util.{Failure, Success, Try}
 
-import com.nvidia.spark.rapids.tool.{AppSummaryInfoBaseProvider, Platform}
+import com.nvidia.spark.rapids.tool.{AppSummaryInfoBaseProvider, OnPremPlatform, Platform}
 import com.nvidia.spark.rapids.tool.analysis.{AggRawMetricsResult, AppSQLPlanAnalyzer}
 import com.nvidia.spark.rapids.tool.profiling.DataSourceProfileResult
 import com.nvidia.spark.rapids.tool.tuning.config.TuningConfiguration
@@ -63,6 +63,26 @@ class QualificationAutoTunerRunner(val appInfoProvider: QualAppSummaryInfoProvid
 
   def runAutoTuner(platform: Platform,
                    userProvidedTuningConfigs: Option[TuningConfiguration]): TuningResult = {
+    val result = tune(platform, userProvidedTuningConfigs)
+    val output = tunerContext.getOutputPath
+    writeTuningReport(result, output, tunerContext.hadoopConf)
+    // Reuse the parsed app, SQL analyzer and lazy shuffle evidence. Each alternative
+    // needs a fresh platform because tuning mutates its recommended worker and cluster.
+    val appDir = QualReportGenConfProvider.getTuningPerAppReportPath(output, result.appID)
+    platform.targetCluster.foreach { cluster =>
+      cluster.candidateTargets.foreach { case (id, target) =>
+        val candidate = new OnPremPlatform(None, Some(target))
+        candidate.clusterInfoFromEventLog = platform.clusterInfoFromEventLog
+        val tuned = tune(candidate, userProvidedTuningConfigs)
+        new BootstrapReportGeneratorPerApp(tuned, s"$appDir/candidates/$id",
+          tunerContext.hadoopConf).generateRecommendedPropertiesWithCommentsReport()
+      }
+    }
+    result
+  }
+
+  private def tune(platform: Platform,
+      userProvidedTuningConfigs: Option[TuningConfiguration]): TuningResult = {
     val autoTuner: AutoTuner =
       QualificationAutoTunerHelper.buildAutoTuner(appInfoProvider, platform,
         userProvidedTuningConfigs = userProvidedTuningConfigs)
@@ -76,10 +96,8 @@ class QualificationAutoTunerRunner(val appInfoProvider: QualAppSummaryInfoProvid
     // The 2nd needs more effort but it favourite because it keeps two separate lists.
     // Otherwise, it is difficult to separate them logically.
     val combinedProps = autoTuner.combineSparkProperties(recommendations)
-    val resultRecord = TuningResult(appInfoProvider.getAppID, recommendations,
+    TuningResult(appInfoProvider.getAppID, recommendations,
       comments, combinedProps = Option(combinedProps))
-    writeTuningReport(resultRecord, tunerContext.getOutputPath, tunerContext.hadoopConf)
-    resultRecord
   }
 }
 
