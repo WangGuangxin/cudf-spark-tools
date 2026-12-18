@@ -59,7 +59,9 @@ class AppInfoProviderMockTest(val maxInput: Double,
       ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
     val gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
     val largestCpuShuffleReadStage: Option[(Long, Long)] = None,
-    val skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None)
+    val skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None,
+    override val hasInMemoryTableScan: Boolean = false,
+    override val hasFallbackForHeapSizing: Boolean = false)
     extends BaseProfilingAppSummaryInfoProvider {
   override def isAppInfoAvailable = true
   override def getMaxFileScanInput: Option[Double] =
@@ -170,14 +172,17 @@ abstract class BaseAutoTunerSuite extends AnyFunSuite with BeforeAndAfterEach
         ShuffleStageInputAnalysis.empty(ShuffleInputProvenance.Measured),
       gpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty,
       largestCpuShuffleReadStage: Option[(Long, Long)] = None,
-      skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None
+      skipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None,
+      hasInMemoryTableScan: Boolean = false,
+      hasFallbackForHeapSizing: Boolean = false
   ): AppInfoProviderMockTest = {
     new AppInfoProviderMockTest(maxInput, spilledMetrics, jvmGCFractions, propsFromLog,
       sparkVersion, rapidsJars, distinctLocationPct, redundantReadSize, meanInput, meanShuffleRead,
       shuffleStagesWithPosSpilling, shuffleSkewStages, scanStagesWithGpuOom,
       gpuShuffleStagesWithContainerOom, maxColumnarExchangeDataSizeBytes,
       maxFileScanInputOverride, pySparkMemoryEvidence, hasSqlCache, shuffleStageInputAnalysis,
-      gpuStageAggMetrics, largestCpuShuffleReadStage, skipMergeShuffleEvidence)
+      gpuStageAggMetrics, largestCpuShuffleReadStage, skipMergeShuffleEvidence,
+      hasInMemoryTableScan, hasFallbackForHeapSizing)
   }
 
   /**

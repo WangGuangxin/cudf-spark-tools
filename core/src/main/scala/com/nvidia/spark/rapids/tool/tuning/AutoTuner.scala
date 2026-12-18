@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids.tool.planparser.db.DBVersionExtractor
 import com.nvidia.spark.rapids.tool.profiling._
 import com.nvidia.spark.rapids.tool.tuning.config.{CategoryEnum, MissingCommentPolicy,
   ProfTuningConfigProvider, PySparkMemoryRebalanceSource, PySparkMemoryTuningPolicy,
-  TuningConfigProvider, TuningConfiguration, TuningEntryDefinition}
+  TuningConfigEntry, TuningConfigProvider, TuningConfiguration, TuningEntryDefinition}
 import com.nvidia.spark.rapids.tool.tuning.plugins.TuningPluginManager
 import org.yaml.snakeyaml.constructor.ConstructorException
 
@@ -1193,6 +1193,35 @@ abstract class AutoTuner(
     }
   }
 
+  // Qualification reports cache scans as supported even when the runtime shim defaults
+  // to the CPU. Keep heap headroom for cached batch deserialization in that case.
+  private def cacheScanFallsBack: Boolean = {
+    appInfoProvider.hasInMemoryTableScan &&
+      getPropertyValue(AutoTuner.IN_MEMORY_TABLE_SCAN_PROPERTY)
+        .map(_.trim.equalsIgnoreCase("false"))
+        .getOrElse(appInfoProvider.getSparkVersion.exists(AutoTuner.hasAqeCacheScanFallback))
+  }
+
+  private def heapPerCore(executorCores: Int): TuningConfigEntry = {
+    if (autoTunerHelper == QualificationAutoTunerHelper && executorCores >= 8 &&
+        appInfoProvider.hasNoFallbackForHeapSizing && !cacheScanFallsBack &&
+        !configProvider.isDefaultValueUserProvided("HEAP_PER_CORE")) {
+      configProvider.getEntry("HEAP_PER_CORE_NO_FALLBACK")
+    } else {
+      configProvider.getEntry("HEAP_PER_CORE")
+    }
+  }
+
+  private def executorHeapBudgetMB(cores: Int): Long = {
+    val requested = heapPerCore(cores).getDefaultAsMemory(ByteUnit.MiB) * cores
+    if (autoTunerHelper == QualificationAutoTunerHelper &&
+        !appInfoProvider.hasFallbackForHeapSizing && !cacheScanFallsBack) {
+      math.min(requested, 24L * 1024)
+    } else {
+      requested
+    }
+  }
+
   /**
    * Recommendation for initial heap size based on certain amount of memory per core.
    * Note that we will later reduce this if needed for off heap memory.
@@ -1203,7 +1232,7 @@ abstract class AutoTuner(
     // Give each executor core up to the configured heap budget.
     // TODO - revisit this in future as we could let heap be bigger
     Math.min(maxExecutorHeap,
-      configProvider.getEntry("HEAP_PER_CORE").getDefaultAsMemory(ByteUnit.MiB) * numExecCores)
+      executorHeapBudgetMB(numExecCores))
   }
 
   /**
@@ -1603,9 +1632,7 @@ abstract class AutoTuner(
     val executorHeapMB = baselineMemorySettings.executorHeap.getOrElse {
       Math.max(
         unconstrainedExecutorHeapMB,
-        configProvider
-          .getEntry("HEAP_PER_CORE")
-          .getDefaultAsMemory(ByteUnit.MiB) * numExecutorCores)
+        executorHeapBudgetMB(numExecutorCores))
     }
     val protectedHeapFloorMB =
       configProvider.getEntry("HEAP_PER_CORE").getMinAsMemory(ByteUnit.MiB) * numExecutorCores
@@ -1803,10 +1830,28 @@ abstract class AutoTuner(
           overheadMB <- overhead if overheadMB > 0 && overheadMB <= availableHostMB
           taskOverheadMB <- taskOverhead
           reserveMB = math.max(4096L, math.min(8192L, (overheadMB * 15 + 99) / 100))
-          limitMB = overheadMB - reserveMB
+          limitMB = qualificationHostLimitMB(overheadMB, reserveMB, memory)
           if limitMB > memory.pinnedMem.getOrElse(0L) + taskOverheadMB.toDouble * executorCores
         } yield RapidsHostLimit(limitMB, recommend = true)
     }
+  }
+
+  // ADB runs the on-prem tuner but bounds the final container and host limit in Aether.
+  // Use the same budget before sizing the shuffle so the submitted count remains sufficient.
+  private def qualificationHostLimitMB(
+      overheadMB: Long, reserveMB: Long, memory: MemorySettings): Long = {
+    val limit = overheadMB - reserveMB
+    val adbTarget = for {
+      worker <- platform.getTargetWorkerInfo
+      if autoTunerHelper == QualificationAutoTunerHelper && !platform.isPlatformCSP
+      if getPropertyValueFromSource("spark.adb.version").isDefined && worker.memoryGB > 0
+      heap <- memory.executorHeap
+    } yield {
+      val podMB = worker.memoryGB * 1024L
+      val available = podMB - math.min(podMB * 12 / 100, 8192L) - heap
+      math.min(limit, math.min(overheadMB, available) * 85 / 100)
+    }
+    adbTarget.getOrElse(limit)
   }
 
   private def reduceRapidsHostLimitAfterExecutorExit(
@@ -1904,10 +1949,10 @@ abstract class AutoTuner(
       .orElse(memory.pinnedMem)
       .getOrElse(0L)
     val partialFileMemThreshold = getPropertyValue(
-      "spark.rapids.memory.host.partialFileBufferMemoryThreshold")
+      AutoTuner.PartialFileThreshold)
       .flatMap(v => Try(v.trim.toDouble).toOption)
       .filter(v => v > 0.0 && v <= 1.0)
-      .getOrElse(0.5)
+      .getOrElse(skipMergeRatio)
     val shuffleSyncEnabled = getPropertyValue("spark.shuffle.sync")
       .exists(_.trim.equalsIgnoreCase("true"))
     val targetBatchSizeBytes = getPropertyValue(GpuBatchAndConcurrencyKeys.BatchSizeBytes) match {
@@ -1919,6 +1964,7 @@ abstract class AutoTuner(
 
     SkipMergePolicyInput(
       hasSqlCacheEvidence = appInfoProvider.hasSqlCacheEvidence,
+      hasInMemoryTableScan = appInfoProvider.hasInMemoryTableScan,
       applicationHadOom = applicationHadOom,
       hasContainerOom = appInfoProvider match {
         case prof: BaseProfilingAppSummaryInfoProvider =>
@@ -1939,6 +1985,45 @@ abstract class AutoTuner(
     )
   }
 
+  private def skipMergeRatio: Double = {
+    Try(configProvider.getEntry("SKIP_MERGE_HOST_RATIO").getDefault.toDouble).toOption
+      .filter(r => r > 0 && r <= 1).getOrElse(0.8)
+  }
+
+  private def canTuneShuffleProperty(key: String): Boolean = {
+    !ignoreRecommendation(key) && !platform.isPropertyPreserved(key)
+  }
+
+  private def useZstdForShuffle: Boolean = {
+    import AutoTuner.{CompressionCodec, ZstdLevel}
+    val source = getPropertyValueFromSource(CompressionCodec).getOrElse("lz4").trim
+    val lz4 = source.equalsIgnoreCase("lz4") ||
+      source == "org.apache.spark.io.LZ4CompressionCodec"
+    lz4 && getPropertyValue("spark.shuffle.compress").forall(_.trim.equalsIgnoreCase("true")) &&
+      (canTuneShuffleProperty(CompressionCodec) ||
+        getPropertyValue(CompressionCodec).exists(_.equalsIgnoreCase("zstd"))) &&
+      (canTuneShuffleProperty(ZstdLevel) || getPropertyValue(ZstdLevel).contains("3"))
+  }
+
+  private def recommendShuffleCapacity(count: Option[Int], ratio: Double): Unit = {
+    import AutoTuner.{CompressionCodec, PartialFileThreshold, ZstdLevel}
+    if (getPropertyValue(PartialFileThreshold).isEmpty &&
+        canTuneShuffleProperty(PartialFileThreshold)) {
+      appendRecommendation(PartialFileThreshold, ratio.toString)
+    }
+    if (useZstdForShuffle) {
+      appendRecommendation(CompressionCodec, "zstd")
+      appendRecommendation(ZstdLevel, "3")
+    }
+    count.foreach { n =>
+      appendRecommendation("spark.executor.instances", n)
+      platform.recommendedClusterInfo = platform.recommendedClusterInfo.map { info =>
+        info.copy(numExecutors = n,
+          numWorkerNodes = math.ceil(n.toDouble / math.max(1, info.numGpusPerNode)).toInt)
+      }
+    }
+  }
+
   private def recommendQualificationSkipMerge(
       memory: MemorySettings,
       executorCores: Int): Unit = {
@@ -1948,11 +2033,25 @@ abstract class AutoTuner(
       return
     }
     val existing = getPropertyValue(key)
+    val existingEnabled = existing.exists(_.trim.equalsIgnoreCase("true"))
+    if (!existingEnabled && (existing.isDefined || !canTuneShuffleProperty(key))) {
+      return
+    }
     val policyConfig = SkipMergePolicyConfig.fromProvider(configProvider)
+    val input = buildSkipMergePolicyInput(memory, executorCores)
+    // Do not discount capacity for the suggested codec. Compression varies by workload.
+    val count = for {
+      evidence <- input.evidence
+      if canTuneShuffleProperty("spark.executor.instances")
+      if getPropertyValue("spark.dynamicAllocation.enabled").forall(_.equalsIgnoreCase("false"))
+      n <- SkipMergeShufflePolicy.requiredExecutors(evidence, input.hostLimitMB,
+        input.partialFileMemoryThreshold, policyConfig.cpuToGpuSizeFactor)
+    } yield n
+    // Evaluate capacity against the proposed cluster before deciding whether to enable skipMerge.
     val decision = SkipMergeShufflePolicy.evaluate(
-      buildSkipMergePolicyInput(memory, executorCores), policyConfig)
+      input.copy(targetExecutors = count.getOrElse(input.targetExecutors)), policyConfig)
 
-    if (existing.isEmpty && !ignoreRecommendation(key) && !platform.isPropertyPreserved(key)) {
+    if (existing.isEmpty) {
       decision match {
         case SkipMergeDecision.Enable(signals) =>
           if (signals.nonEmpty) {
@@ -1963,12 +2062,15 @@ abstract class AutoTuner(
           logInfo(s"Not recommending $key=true: $reason")
           appendComment(key, s"is not recommended: $reason")
       }
-    } else if (existing.exists(_.trim.equalsIgnoreCase("true"))) {
+    } else {
       decision match {
         case SkipMergeDecision.Block(reason, true) =>
           appendComment(key, s"is enabled, but heuristic checks flagged a risk: $reason")
         case _ =>
       }
+    }
+    if (targetUsesSkipMergeShuffle && input.evidence.exists(_.maxSqlShuffleWriteBytes > 0)) {
+      recommendShuffleCapacity(count, input.partialFileMemoryThreshold)
     }
   }
 
@@ -2473,7 +2575,7 @@ abstract class AutoTuner(
         }
       } else {
         logInfo("Available memory per exec is not specified")
-        addMissingMemoryComments()
+        addMissingMemoryComments(execCores)
       }
     } else {
       addDefaultComments()
@@ -3295,8 +3397,8 @@ abstract class AutoTuner(
     }
   }
 
-  private def addMissingMemoryComments(): Unit = {
-    commentsForMissingMemoryProps.foreach {
+  private def addMissingMemoryComments(executorCores: Int): Unit = {
+    commentsForMissingMemoryProps(heapPerCore(executorCores).getDefault).foreach {
       case (key, value) =>
         if (!skippedRecommendations.contains(key)) {
           appendComment(value)
@@ -3613,6 +3715,9 @@ object AutoTuner {
   private val ExecutorMemoryOverhead = "spark.executor.memoryOverhead"
   private val RapidsHostLimitEnabled = "spark.rapids.memory.host.offHeapLimit.enabled"
   private val RapidsHostLimitSize = "spark.rapids.memory.host.offHeapLimit.size"
+  private val PartialFileThreshold = "spark.rapids.memory.host.partialFileBufferMemoryThreshold"
+  private val CompressionCodec = "spark.io.compression.codec"
+  private val ZstdLevel = "spark.io.compression.zstd.level"
   private val RapidsSkipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
   private val HostLimitAllocatorDefaults = Seq(
     "spark.executorEnv.MALLOC_ARENA_MAX" -> "4",
@@ -4127,10 +4232,9 @@ trait AutoTunerCommentsWithTuningConfigs {
   }
 
   // scalastyle:off line.size.limit
-  protected val commentsForMissingMemoryProps: Map[String, String] = Map(
+  protected def commentsForMissingMemoryProps(heapPerCore: String): Map[String, String] = Map(
     "spark.executor.memory" ->
-      generateMissingComment("spark.executor.memory",
-        s"${configProvider.getEntry("HEAP_PER_CORE").getDefault}/core"),
+      generateMissingComment("spark.executor.memory", s"$heapPerCore/core"),
     "spark.rapids.memory.pinnedPool.size" ->
       generateMissingComment("spark.rapids.memory.pinnedPool.size",
         configProvider.getEntry("PINNED_MEMORY").getDefault))
@@ -4150,6 +4254,6 @@ trait AutoTunerCommentsWithTuningConfigs {
       "'spark.rapids.sql.enabled' should be true to enable SQL operations on the GPU.",
     "spark.sql.adaptive.enabled" ->
       "'spark.sql.adaptive.enabled' should be enabled for better performance."
-  ) ++ commentsForMissingMemoryProps
+  ) ++ commentsForMissingMemoryProps(configProvider.getEntry("HEAP_PER_CORE").getDefault)
   // scalastyle:off line.size.limit
 }

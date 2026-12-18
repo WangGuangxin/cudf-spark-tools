@@ -329,6 +329,27 @@ tuningDefinitions:
     category: tuning
     confType:
       name: string
+  - label: spark.rapids.memory.host.partialFileBufferMemoryThreshold
+    description: Fraction of the RAPIDS host limit available for partial shuffle buffers.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: double
+  - label: spark.io.compression.codec
+    description: Spark compression codec for multithreaded shuffle.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: string
+  - label: spark.io.compression.zstd.level
+    description: Compression level for the Spark Zstandard codec.
+    enabled: true
+    level: cluster
+    category: tuning
+    confType:
+      name: int
   - label: spark.rapids.shuffle.multithreaded.skipMerge
     description: Serve partial shuffle files directly in multithreaded shuffle mode.
     enabled: true

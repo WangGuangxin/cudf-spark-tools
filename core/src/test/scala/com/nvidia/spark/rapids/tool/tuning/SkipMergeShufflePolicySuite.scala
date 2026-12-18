@@ -440,6 +440,22 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     custom.maxPartialFilesPerExecutor shouldBe 1500
   }
 
+  test("skipMerge sizes peak SQL writes, rounds up and handles missing capacity") {
+    val ev = healthyEvidence(maxSqlShuffleWriteBytes = 80 * GiB,
+      totalShuffleWriteBytes = 240 * GiB)
+    def count(bytes: Long, limit: Long = 102400L, ratio: Double = 0.8) =
+      SkipMergeShufflePolicy.requiredExecutors(ev.copy(maxSqlShuffleWriteBytes = bytes),
+        limit, ratio, 1.0)
+    count(1L) shouldBe Some(1)
+    count(80 * GiB) shouldBe Some(1)
+    count(80 * GiB + 1) shouldBe Some(2)
+    count(80 * GiB, ratio = 0.25) shouldBe Some(4)
+    count(0L) shouldBe None
+    count(GiB, limit = 0L) shouldBe None
+    count(GiB, ratio = Double.NaN) shouldBe None
+    count(GiB, ratio = 1.1) shouldBe None
+  }
+
   test("QualificationAutoTuner integrates SkipMergeShufflePolicy for SQL cache and evidence") {
     val skipMerge = "spark.rapids.shuffle.multithreaded.skipMerge"
     val connections = "spark.shuffle.io.numConnectionsPerPeer"
@@ -449,6 +465,10 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
     def runQualification(
         hasSqlCache: Boolean = false,
         evidence: Option[SkipMergeShuffleEvidence] = None,
+        cacheScan: Boolean = false,
+        fallback: Boolean = false,
+        pinCount: Boolean = true,
+        source: Map[String, String] = Map.empty,
         enforced: Map[String, String] = Map.empty): (Map[String, String], String) = {
       val props = mutable.LinkedHashMap(
         "spark.executor.cores" -> "4",
@@ -456,17 +476,27 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
         "spark.executor.memory" -> "16g",
         "spark.sql.files.maxPartitionBytes" -> "128m",
         "spark.sql.shuffle.partitions" -> "200")
+      if (!pinCount) props("spark.adb.version") = "3.5.1"
+      props ++= source
       val info = getMockInfoProvider(
         0.0, Seq(0L), Seq(0.0), props, Some("3.5.1"),
-        hasSqlCache = hasSqlCache,
+        hasSqlCache = hasSqlCache || cacheScan,
+        hasInMemoryTableScan = cacheScan,
+        hasFallbackForHeapSizing = fallback,
         largestCpuShuffleReadStage = Some((1032L, 74L * GiB)),
         skipMergeShuffleEvidence = evidence)
+      // Keep the original memory pressure for fixed-size tests. For automatic sizing use
+      // the ADB .8 worker with a 24 GiB heap cap and the Q5 CPU shuffle measurements.
+      val instances = if (pinCount) {
+        Map("spark.executor.instances" -> "2", "spark.executor.memory" -> "64g")
+      } else {
+        Map("spark.rapids.memory.pinnedPool.size" -> "16g")
+      }
       val baseEnforced = Map(
-        "spark.executor.instances" -> "2",
-        "spark.rapids.memory.host.offHeapLimit.enabled" -> "true") ++ enforced
+        "spark.rapids.memory.host.offHeapLimit.enabled" -> "true") ++ instances ++ enforced
       val target = ToolTestUtils.buildTargetClusterInfo(
         cpuCores = Some(32),
-        memoryGB = Some(128L),
+        memoryGB = Some(if (pinCount) 128L else 188L),
         gpuCount = Some(1),
         gpuDevice = Some(GpuTypes.L4.toString),
         enforcedSparkProperties = baseEnforced)
@@ -481,7 +511,50 @@ class SkipMergeShufflePolicySuite extends BaseAutoTunerSuite {
       (recs.map(p => p.name -> p.getTuneValue()).toMap, comments.map(_.comment).mkString("\n"))
     }
 
-    // 1. SQL cache forbids skipMerge and cascades cleanly (no pinned reduction, no 4 connections)
+    val q5 = Some(healthyEvidence(maxSqlShuffleWriteBytes = 135878233538L,
+      totalShuffleWriteBytes = 135878233538L, maxStageShuffleWriteBytes = 81370514976L))
+    val codec = "spark.io.compression.codec"
+    val level = "spark.io.compression.zstd.level"
+    val threshold = "spark.rapids.memory.host.partialFileBufferMemoryThreshold"
+    val instanceKey = "spark.executor.instances"
+    val (sized, reasons) = runQualification(evidence = q5, pinCount = false)
+    withClue(reasons) { sized.get(skipMerge) shouldBe Some("true") }
+    sized("spark.executor.memory") shouldBe "24g"
+    sized(instanceKey) shouldBe "2"
+    sized(threshold) shouldBe "0.8"
+    sized(codec) shouldBe "zstd"
+    sized(level) shouldBe "3"
+    val (lz4, _) = runQualification(evidence = q5, pinCount = false,
+      source = Map(codec -> "lz4"), enforced = Map(threshold -> "0.4"))
+    lz4(codec) shouldBe "zstd"
+    lz4(instanceKey) shouldBe "3"
+    val (snappy, _) = runQualification(evidence = q5, pinCount = false,
+      source = Map(codec -> "snappy"))
+    snappy.get(codec) should not be Some("zstd")
+    snappy.get(level) shouldBe None
+    val (disabled, _) = runQualification(evidence = q5, pinCount = false,
+      enforced = Map(skipMerge -> "false"))
+    disabled.get(codec) shouldBe None
+    disabled.get(threshold) shouldBe None
+    val (unsafe, _) = runQualification(hasSqlCache = true, evidence = q5, pinCount = false)
+    unsafe.get(skipMerge) shouldBe None
+    unsafe.get(codec) shouldBe None
+    unsafe.get(instanceKey) shouldBe disabled.get(instanceKey)
+
+    // The 3.5.1 cache scan is CPU by default, but the downstream SQL shuffle can use skipMerge.
+    val cached = runQualification(cacheScan = true, evidence = q5, pinCount = false)._1
+    cached("spark.executor.memory") shouldBe "64g"
+    cached(skipMerge) shouldBe "true"
+    cached(instanceKey) shouldBe "2"
+    cached(codec) shouldBe "zstd"
+    cached.get(AutoTuner.IN_MEMORY_TABLE_SCAN_PROPERTY) shouldBe None
+    runQualification(cacheScan = true)._1.get(skipMerge) shouldBe None
+    val failed = Some(healthyEvidence(hasFailedStages = true))
+    runQualification(cacheScan = true, evidence = failed)._1.get(skipMerge) shouldBe None
+    val fallback = runQualification(fallback = true, evidence = q5, pinCount = false)._1
+    fallback("spark.executor.memory") shouldBe "64g"
+
+    // 1. Unverified SQL cache usage still blocks skipMerge.
     val (cacheRecs, cacheComments) = runQualification(hasSqlCache = true)
     cacheRecs.get(skipMerge) shouldBe None
     cacheRecs.get(connections) shouldBe None

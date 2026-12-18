@@ -114,7 +114,8 @@ case class SkipMergePolicyInput(
     partialFileMemoryThreshold: Double,
     shuffleSyncEnabled: Boolean,
     evidence: Option[SkipMergeShuffleEvidence],
-    targetBatchSizeBytes: Long = SkipMergeShuffleEvidence.DEFAULT_TARGET_BATCH_SIZE_BYTES)
+    targetBatchSizeBytes: Long = SkipMergeShuffleEvidence.DEFAULT_TARGET_BATCH_SIZE_BYTES,
+    hasInMemoryTableScan: Boolean = false)
 
 sealed trait SkipMergeDecision {
   def shouldEnable: Boolean
@@ -135,8 +136,8 @@ object SkipMergeDecision {
  * `spark.rapids.shuffle.multithreaded.skipMerge=true`.
  *
  * The policy enforces two objectives in order:
- * 1. Stability & correctness: block unsafe lifecycle patterns (SQL cache / reuse, pure RDD
- *    shuffles, OOM / failed stages, skew / 2 GiB buffer cliff, FD pressure, host-memory overrun).
+ * 1. Stability & correctness: block unverified cache use, pure RDD
+ *    shuffles, OOM / failed stages, skew / 2 GiB buffer cliff, FD pressure, host-memory overrun.
  * 2. Performance benefit: require meaningful shuffle volume or shuffle I/O share that fits
  *    within the executor's host memory budget and avoid high-fanout remote lock-contention cases.
  */
@@ -149,10 +150,30 @@ object SkipMergeShufflePolicy {
   private val SPILL_BUDGET_SAFETY_FACTOR: Double = 0.7
   private val HIGH_FANOUT_WRITE_TIME_CUTOFF: Double = 0.10
 
+  // Buffers survive until SQLExecutionEnd. Count writes once per SQL, not reads plus writes.
+  def requiredExecutors(
+      evidence: SkipMergeShuffleEvidence,
+      hostLimitMB: Long,
+      ratio: Double,
+      sizeFactor: Double): Option[Int] = {
+    val bytes = evidence.maxSqlShuffleWriteBytes
+    val budget = hostLimitMB * BYTES_PER_MIB * ratio
+    if (bytes <= 0 || hostLimitMB <= 0 || !(ratio > 0 && ratio <= 1) ||
+        !(sizeFactor > 0) || sizeFactor.isInfinity) {
+      None
+    } else {
+      Some(math.max(1, math.ceil(bytes * sizeFactor / budget).toInt))
+    }
+  }
+
   def evaluate(
       input: SkipMergePolicyInput,
       config: SkipMergePolicyConfig = SkipMergePolicyConfig.default): SkipMergeDecision = {
-    if (input.hasSqlCacheEvidence) {
+    // A cache scan alone does not imply reuse of shuffle buffers across SQL executions.
+    // Require actual SQL shuffle metrics before applying the normal capacity checks.
+    val measuredCacheScan = input.hasInMemoryTableScan &&
+      input.evidence.exists(_.maxSqlShuffleWriteBytes > 0L)
+    if (input.hasSqlCacheEvidence && !measuredCacheScan) {
       return SkipMergeDecision.Block(
         "SQL cache usage was detected; skipMerge cleans up shuffle buffers on SQLExecutionEnd " +
           "which is unsafe when cached or reused shuffle data may outlive a SQL execution.",

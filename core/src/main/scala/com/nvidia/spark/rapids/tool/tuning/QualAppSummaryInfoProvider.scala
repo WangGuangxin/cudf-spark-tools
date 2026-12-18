@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids.tool.tuning
 
 import com.nvidia.spark.rapids.tool.AppSummaryInfoBaseProvider
 import com.nvidia.spark.rapids.tool.analysis.{AggRawMetricsResult, AppSQLPlanAnalyzer}
+import com.nvidia.spark.rapids.tool.planparser.ops.OpActions
 import com.nvidia.spark.rapids.tool.profiling.{DataSourceProfileResult, PySparkMemoryEvidence, ShuffleInputProvenance, ShuffleStageInputAnalysis, SkipMergeShuffleEvidence}
 
 import org.apache.spark.internal.Logging
@@ -77,6 +78,24 @@ class QualAppSummaryInfoProvider(
   }
 
   override def hasSqlCacheEvidence: Boolean = appInfo.hasSqlCacheEvidence
+
+  override lazy val hasInMemoryTableScan: Boolean = appAggStats.exists { summary =>
+    summary.planInfo.exists(_.execInfo.exists { node =>
+      def isScan(name: String): Boolean =
+        name == "InMemoryTableScan" || name == "InMemoryTableScanExec" ||
+          name.startsWith("Scan In-memory table ")
+      isScan(node.exec) || node.children.exists(_.exists(child => isScan(child.exec)))
+    })
+  }
+
+  // An unsupported operator's estimated task time can round down to zero.
+  override lazy val hasFallbackForHeapSizing: Boolean = appAggStats.exists { summary =>
+    summary.stageInfo.exists(_.unsupportedExecs.exists(_.getOpAction != OpActions.IgnorePerf))
+  }
+
+  override lazy val hasNoFallbackForHeapSizing: Boolean = appAggStats.exists { summary =>
+    summary.sqlDataframeTaskDuration > 0 && summary.stageInfo.nonEmpty && !hasFallbackForHeapSizing
+  }
 
   def getAppID: String = appInfo.appId
 

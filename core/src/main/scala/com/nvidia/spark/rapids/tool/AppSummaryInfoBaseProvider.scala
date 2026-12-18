@@ -75,6 +75,9 @@ class AppSummaryInfoBaseProvider extends AppInfoPropertyGetter
   def getPySparkMemoryEvidence: Seq[PySparkMemoryEvidence] = Seq.empty
   def getGpuStageAggMetrics: Seq[StageAggGpuMetricsProfileResult] = Seq.empty
   def hasSqlCacheEvidence: Boolean = false
+  def hasInMemoryTableScan: Boolean = false
+  def hasFallbackForHeapSizing: Boolean = false
+  def hasNoFallbackForHeapSizing: Boolean = false
   def getSourceSparkRuntime: Option[SparkRuntime.SparkRuntime] = None
   def getSkipMergeShuffleEvidence: Option[SkipMergeShuffleEvidence] = None
   def getShuffleDiskSavingsSummary: Option[ShuffleDiskSavingsSummary] = None

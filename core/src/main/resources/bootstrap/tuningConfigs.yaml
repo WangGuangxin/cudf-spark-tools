@@ -129,6 +129,14 @@ default:
     min: 750m
     usedBy: spark.executor.memory
 
+  - name: HEAP_PER_CORE_NO_FALLBACK
+    description: >-
+      Qualification heap per core for executors with at least 8 cores when SQL stages have
+      no unsupported operators after excluding IgnorePerf. An explicit HEAP_PER_CORE default
+      takes precedence.
+    default: 1g
+    usedBy: spark.executor.memory
+
   - name: PYSPARK_MEMORY_EVIDENCE_HEADROOM_MULTIPLIER
     description: >-
       Multiplier applied to the observed p95 ProcessTreePythonVMemory executor peak when sizing
@@ -272,6 +280,11 @@ default:
     usedBy: spark.sql.shuffle.partitions, spark.sql.adaptive.coalescePartitions.initialPartitionNum
 
   # Skip-merge Qualification heuristic policy configs.
+  - name: SKIP_MERGE_HOST_RATIO
+    description: Fraction of the host off-heap limit used for skipMerge capacity planning.
+    default: 0.8
+    usedBy: spark.rapids.memory.host.partialFileBufferMemoryThreshold, spark.executor.instances
+
   - name: SKIP_MERGE_CPU_TO_GPU_SIZE_FACTOR
     description: >-
       Factor applied to CPU shuffle write bytes to estimate GPU shuffle buffer footprint.
